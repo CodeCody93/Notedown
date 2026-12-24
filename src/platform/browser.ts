@@ -740,17 +740,22 @@ export const browserIO: FileIO = {
           types: pickerTypesFor(opts),
         })
         if (handle === null) return null // user cancelled the picker
-        await writeHandle(handle, content)
+        // Derive the would-be path before writing so beforeWrite can validate
+        // (and claim) it without any bytes reaching the destination first.
         const newPath = encodeDocPath('fs', makeKey(), handle.name)
+        if (opts?.beforeWrite !== undefined && !(await opts.beforeWrite(newPath))) return null
+        await writeHandle(handle, content)
         await putHandle(newPath, handle)
         await putFileSnapshot(newPath, handle.name, content)
         requestPersistentStorage()
         return newPath
       }
 
-      // No save picker: hand the file to the browser's download flow.
-      downloadOrThrow(new Blob([content], { type: mimeForSave(opts, name) }), name)
+      // No save picker: hand the file to the browser's download flow. Derive
+      // the would-be path before downloading so beforeWrite can cancel it.
       const webPath = encodeDocPath('web', makeKey(), name)
+      if (opts?.beforeWrite !== undefined && !(await opts.beforeWrite(webPath))) return null
+      downloadOrThrow(new Blob([content], { type: mimeForSave(opts, name) }), name)
       await putFileSnapshot(webPath, name, content)
       requestPersistentStorage()
       return webPath
@@ -760,6 +765,7 @@ export const browserIO: FileIO = {
     // keep its path so the document identity (and Open Recent entry) is stable.
     if (parsed !== null && parsed.kind === 'web') {
       const name = parsed.name
+      if (opts?.beforeWrite !== undefined && !(await opts.beforeWrite(path))) return null
       downloadOrThrow(new Blob([content], { type: mimeForName(name) }), name)
       await putFileSnapshot(path, name, content)
       requestPersistentStorage()
@@ -772,6 +778,7 @@ export const browserIO: FileIO = {
       if (!(await requestPermission(handle, 'readwrite'))) {
         throw new Error(`Write permission denied for "${path}".`)
       }
+      if (opts?.beforeWrite !== undefined && !(await opts.beforeWrite(path))) return null
       await writeHandle(handle, content)
       // Re-store a handle found under the legacy bare id under its encoded path.
       if (parsed === null) await putHandle(path, handle)
@@ -784,6 +791,7 @@ export const browserIO: FileIO = {
     // download using the display name encoded in the path. The snapshot keeps
     // Open Recent readable even without a handle.
     const fallbackName = parsed?.name ?? fileNameOf(path)
+    if (opts?.beforeWrite !== undefined && !(await opts.beforeWrite(path))) return null
     downloadOrThrow(new Blob([content], { type: mimeForName(fallbackName) }), fallbackName)
     await putFileSnapshot(path, fallbackName, content)
     requestPersistentStorage()

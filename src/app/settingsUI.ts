@@ -15,6 +15,12 @@ import type { Settings, ThemeSetting } from './settings'
 export interface SettingsModalDeps {
   getSettings: () => Settings
   onApply: (patch: Partial<Settings>) => void
+  /**
+   * Whether the host can open documents in separate OS windows (desktop only).
+   * Defaults to false so web/unknown hosts keep the "New window" choice
+   * disabled and effectively stay on the default "New tab" destination.
+   */
+  supportsWindows?: () => boolean
 }
 
 interface SettingsEls {
@@ -30,6 +36,8 @@ interface SettingsEls {
   extraMenu: HTMLInputElement
   navigator: HTMLInputElement
   autoUpdate: HTMLInputElement
+  windowRadio: HTMLInputElement
+  windowsHint: HTMLElement
 }
 
 let deps: SettingsModalDeps | null = null
@@ -53,6 +61,19 @@ function byId(id: string): HTMLElement {
 
 function applyPatch(patch: Partial<Settings>): void {
   if (deps !== null) deps.onApply(patch)
+}
+
+/** Whether the host reports support for opening files in separate windows. */
+function supportsWindows(): boolean {
+  return deps?.supportsWindows?.() ?? false
+}
+
+/** Enable/disable the New window choice and its desktop-only hint. */
+function syncWindowsAvailability(): void {
+  if (els === null) return
+  const available = supportsWindows()
+  els.windowRadio.disabled = !available
+  els.windowsHint.hidden = available
 }
 
 // --- DOM construction (once, at wire time) ---
@@ -172,6 +193,35 @@ function buildEditingFieldset(): {
   return { fieldset, fontSize, lineHeight, lineWrapping, autosaveDrafts, spellCheck }
 }
 
+function buildFilesFieldset(): {
+  fieldset: HTMLFieldSetElement
+  windowRadio: HTMLInputElement
+  windowsHint: HTMLElement
+} {
+  const fieldset = buildFieldset('Files')
+  const groupLabel = document.createElement('div')
+  groupLabel.className = 'settings-group-label'
+  groupLabel.textContent = 'Open files in'
+  fieldset.appendChild(groupLabel)
+  const group = document.createElement('div')
+  group.className = 'settings-radio-group'
+  const tabInput = document.createElement('input')
+  tabInput.type = 'radio'
+  tabInput.name = 'settings-open-destination'
+  tabInput.value = 'tab'
+  const windowInput = document.createElement('input')
+  windowInput.type = 'radio'
+  windowInput.name = 'settings-open-destination'
+  windowInput.value = 'window'
+  group.append(row(tabInput, 'New tab'), row(windowInput, 'New window'))
+  fieldset.appendChild(group)
+  const windowsHint = document.createElement('p')
+  windowsHint.className = 'settings-hint'
+  windowsHint.textContent = 'Separate windows are desktop-only.'
+  fieldset.appendChild(windowsHint)
+  return { fieldset, windowRadio: windowInput, windowsHint }
+}
+
 function buildMenubarFieldset(): { fieldset: HTMLFieldSetElement; extraMenu: HTMLInputElement } {
   const fieldset = buildFieldset('Menubar')
   const extraMenu = document.createElement('input')
@@ -228,17 +278,18 @@ function buildDialog(): SettingsEls {
   closeBtn.textContent = '\u00d7' // ×
   header.append(title, closeBtn)
 
-  // Desktop: Theme | Editing + Menubar + Panels + Updates side by side (.settings-grid is 2 cols).
+  // Desktop: Theme | Editing + Files + Menubar + Panels + Updates side by side (.settings-grid is 2 cols).
   const grid = document.createElement('div')
   grid.className = 'settings-grid'
   grid.appendChild(buildThemeFieldset())
   const editCol = document.createElement('div')
   editCol.className = 'settings-col'
   const editing = buildEditingFieldset()
+  const files = buildFilesFieldset()
   const menubar = buildMenubarFieldset()
   const panels = buildPanelsFieldset()
   const updates = buildUpdatesFieldset()
-  editCol.append(editing.fieldset, menubar.fieldset, panels.fieldset, updates.fieldset)
+  editCol.append(editing.fieldset, files.fieldset, menubar.fieldset, panels.fieldset, updates.fieldset)
   grid.appendChild(editCol)
 
   dialog.append(header, grid)
@@ -258,6 +309,8 @@ function buildDialog(): SettingsEls {
     extraMenu: menubar.extraMenu,
     navigator: panels.navigator,
     autoUpdate: updates.autoUpdate,
+    windowRadio: files.windowRadio,
+    windowsHint: files.windowsHint,
   }
 }
 
@@ -300,11 +353,14 @@ function onCloseClick(): void {
 
 function onRadioChange(ev: Event): void {
   const input = ev.target as HTMLInputElement
-  if (!input.checked) return
+  if (!input.checked || input.disabled) return
   if (input.name === 'settings-theme') {
     applyPatch({ theme: input.value as ThemeSetting })
   } else if (input.name === 'settings-mode') {
     applyPatch({ defaultMode: input.value as 'live' | 'source' })
+  } else if (input.name === 'settings-open-destination') {
+    if (input.value === 'window' && !supportsWindows()) return
+    applyPatch({ openDestination: input.value === 'window' ? 'window' : 'tab' })
   }
 }
 
@@ -393,9 +449,13 @@ function checkRadio(name: string, value: string): void {
 /** Re-sync every control from getSettings() — called on every open. */
 function refreshValues(): void {
   if (deps === null || els === null) return
+  syncWindowsAvailability()
   const s = deps.getSettings()
   checkRadio('settings-theme', s.theme)
   checkRadio('settings-mode', s.defaultMode)
+  // On hosts without separate windows, a stored 'window' preference (e.g. a
+  // desktop profile opened on the web) is shown as its effective 'tab' value.
+  checkRadio('settings-open-destination', supportsWindows() ? s.openDestination : 'tab')
   els.fontSize.value = String(s.fontSize)
   els.lineHeight.value = String(s.lineHeight)
   els.lineWrapping.checked = s.lineWrapping
@@ -425,7 +485,11 @@ function focusFirst(): void {
 export function wireSettingsModal(nextDeps: SettingsModalDeps): void {
   byId('settings-modal-root') // throws when the mount point is missing
   deps = nextDeps
-  if (wired && els !== null && els.root.isConnected) return
+  if (wired && els !== null && els.root.isConnected) {
+    // Re-wiring swaps deps (including supportsWindows) without rebuilding.
+    syncWindowsAvailability()
+    return
+  }
   wired = true
   if (isOpen) {
     // The previous dialog was detached (e.g. a fresh document) — reset so the
@@ -436,6 +500,7 @@ export function wireSettingsModal(nextDeps: SettingsModalDeps): void {
     onClose = null
   }
   els = buildDialog()
+  syncWindowsAvailability()
 }
 
 export function openSettingsModal(opts?: SettingsModalOptions): void {

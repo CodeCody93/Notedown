@@ -13,6 +13,7 @@ describe('DEFAULT_SETTINGS', () => {
       spellCheck: true,
       defaultMode: 'live',
       navigatorVisible: true,
+      openDestination: 'tab',
       autoCheckForUpdates: false,
       lastUpdateCheckAt: null,
     })
@@ -43,6 +44,17 @@ describe('mergeSettings', () => {
     expect(merged.spellCheck).toBe(DEFAULT_SETTINGS.spellCheck)
     expect(merged.defaultMode).toBe(DEFAULT_SETTINGS.defaultMode)
     expect(merged.navigatorVisible).toBe(DEFAULT_SETTINGS.navigatorVisible)
+    expect(merged.openDestination).toBe(DEFAULT_SETTINGS.openDestination)
+  })
+
+  it('openDestination: accepts only tab/window and coerces everything else to tab', () => {
+    expect(mergeSettings({ openDestination: 'tab' }).openDestination).toBe('tab')
+    expect(mergeSettings({ openDestination: 'window' }).openDestination).toBe('window')
+    expect(mergeSettings({}).openDestination).toBe('tab')
+    expect(mergeSettings({ openDestination: 'new-window' as unknown as 'tab' }).openDestination).toBe('tab')
+    expect(mergeSettings({ openDestination: '' as unknown as 'tab' }).openDestination).toBe('tab')
+    expect(mergeSettings({ openDestination: null as unknown as 'tab' }).openDestination).toBe('tab')
+    expect(mergeSettings({ openDestination: 1 as unknown as 'tab' }).openDestination).toBe('tab')
   })
 
   it('navigatorVisible: passes a stored false through and defaults to true when absent', () => {

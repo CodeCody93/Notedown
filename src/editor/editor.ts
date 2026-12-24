@@ -61,10 +61,38 @@ function hasImage(e: ClipboardEvent): boolean {
   return false
 }
 
+/**
+ * Opaque in-memory snapshot of one document's editor state for multi-tab
+ * support: the full CodeMirror `EditorState` (doc, selection, undo/redo
+ * history, state fields) paired with the per-document mode and the wrap /
+ * scroll values needed to restore the view. Snapshots are not serializable.
+ */
+export interface EditorStateSnapshot {
+  readonly state: EditorState
+  readonly mode: 'live' | 'source'
+  readonly wrap: boolean
+  readonly scrollTop: number
+}
+
 export interface EditorController {
   /** Programmatic replace of the whole doc. MUST NOT fire the onChange callbacks. Returns true when the content actually changed (false = no-op). */
   setContent(text: string): boolean
   getContent(): string
+  /**
+   * Capture the full per-document editor state (document, selection, undo/redo
+   * history, state fields) plus the controller's mode/wrap values and the
+   * current scroll position. Does not mutate the editor, document, or history.
+   */
+  captureState(): EditorStateSnapshot
+  /**
+   * Restore a snapshot captured by `captureState`, replacing the editor state
+   * (so history/selection/state fields belong to that document) and restoring
+   * the scroll position. Window-level settings (wrap, readOnly, font size/line
+   * height, spellcheck) stay in effect; `modeOverride` applies a per-document
+   * mode change that happened while the document was parked. Does not invoke
+   * the onChange callbacks.
+   */
+  restoreState(snapshot: EditorStateSnapshot, modeOverride?: 'live' | 'source'): void
   focus(): void
   destroy(): void
   /** Root DOM element of the editor (anchor for popovers such as the emoji picker). */
@@ -315,6 +343,62 @@ export function createEditor(mount: HTMLElement, opts?: EditorCreateOptions): Ed
     },
     getContent(): string {
       return view.state.doc.toString()
+    },
+    captureState(): EditorStateSnapshot {
+      return {
+        state: view.state,
+        mode,
+        wrap,
+        scrollTop: view.scrollDOM.scrollTop,
+      }
+    },
+    restoreState(snapshot: EditorStateSnapshot, modeOverride?: 'live' | 'source'): void {
+      const nextMode = modeOverride ?? snapshot.mode
+      // wrap/readOnly are window settings, so the controller's current closure
+      // values win over whatever the parked document was last built with. The
+      // snapshot's mode/wrap/read-only tell us whether its state needs to be
+      // reconfigured to match.
+      const nextReadOnly = readOnly
+      const effects: StateEffect<unknown>[] = []
+      if (nextReadOnly !== snapshot.state.readOnly) {
+        // Reconfigure readOnly FIRST: a full StateEffect.reconfigure preserves
+        // existing compartment contents, so the readOnly compartment would
+        // keep the parked state's old value if it were not explicitly updated
+        // in the same transaction. Ordering this first also makes
+        // applyTransaction copy the compartments map before modifying it,
+        // leaving the snapshot's own config untouched.
+        effects.push(
+          readOnlyCompartment.reconfigure([
+            EditorState.readOnly.of(nextReadOnly),
+            EditorView.editable.of(!nextReadOnly),
+          ]),
+        )
+      }
+      if (nextMode !== snapshot.mode || wrap !== snapshot.wrap) {
+        // Reconfigure mode/wrap on the restored state. `history()` wraps a
+        // module-level singleton StateField present in both old and new
+        // configs, so reconfigure copies the document's HistoryState over and
+        // the field's update is a no-op for this effect-only transaction:
+        // undo/redo survive mode/wrap changes while the document is parked.
+        effects.push(StateEffect.reconfigure.of(buildExtensions(nextMode, wrap)))
+      }
+      let nextState = snapshot.state
+      if (effects.length > 0) {
+        // Apply against the snapshot state (not the view), then install the
+        // result with a single setState that fires no update listeners.
+        nextState = snapshot.state.update({ effects }).state
+      }
+      const prevSuppress = suppressChange
+      suppressChange = true
+      try {
+        // Keep the per-document mode closure in sync with the restored doc
+        // before any future setMode/setWrapping/resetHistory rebuild.
+        mode = nextMode
+        view.setState(nextState)
+        view.scrollDOM.scrollTop = snapshot.scrollTop
+      } finally {
+        suppressChange = prevSuppress
+      }
     },
     focus(): void {
       view.focus()

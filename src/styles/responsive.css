@@ -1,4 +1,14 @@
 @media (max-width: 640px) {
+  .tab {
+    flex-basis: 136px;
+    min-width: 84px;
+    padding: 0 4px 0 9px;
+  }
+
+  .tab-new {
+    margin: 0 2px;
+  }
+
   .toolbar {
     flex-wrap: wrap;
   }

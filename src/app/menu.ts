@@ -40,7 +40,10 @@ export interface MenuEntry extends FormattingMenuEntry {
 
 export const FILE_MENU: MenuEntry[] = [
   { id: 'new', label: 'New', hotkey: 'new', icon: ICON.new },
+  { id: 'new-window', label: 'New window', hotkey: 'new-window', icon: ICON.new },
   { id: 'open', label: 'Open', hotkey: 'open', icon: ICON.open },
+  { id: 'open-new-tab', label: 'Open in New Tab…', icon: ICON.open },
+  { id: 'open-new-window', label: 'Open in New Window…', icon: ICON.open },
   {
     id: 'open-recent',
     label: 'Open Recent',

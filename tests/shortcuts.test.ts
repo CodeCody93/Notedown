@@ -13,8 +13,12 @@ import {
 // chords (`find`/`replace`) appended when the Help dialog was audited.
 const ALL_IDS = [
   'new',
+  'new-window',
   'open',
   'open-recent',
+  'close-tab',
+  'next-tab',
+  'prev-tab',
   'save',
   'save-as',
   'export',
@@ -108,6 +112,20 @@ describe('SHORTCUTS table', () => {
       expect(byId.get(id)?.keys, `chord for "${id}"`).toEqual(keys)
     }
   })
+
+  it('defines the tab/multiwindow shortcuts with exact chords and labels', () => {
+    const byId = new Map(SHORTCUTS.map((d) => [d.id, d]))
+    // The existing primary New action stays Mod-n (new tab).
+    expect(byId.get('new')?.keys).toEqual(['Mod-n'])
+    expect(byId.get('new-window')?.keys).toEqual(['Mod-Shift-n'])
+    expect(byId.get('new-window')?.label).toBe('New window')
+    expect(byId.get('close-tab')?.keys).toEqual(['Mod-w'])
+    expect(byId.get('close-tab')?.label).toBe('Close tab')
+    expect(byId.get('next-tab')?.keys).toEqual(['Mod-Tab'])
+    expect(byId.get('next-tab')?.label).toBe('Next tab')
+    expect(byId.get('prev-tab')?.keys).toEqual(['Mod-Shift-Tab'])
+    expect(byId.get('prev-tab')?.label).toBe('Previous tab')
+  })
 })
 
 describe('findDuplicateChords', () => {
@@ -175,6 +193,17 @@ describe('chordLabel', () => {
     expect(chordLabel('Mod-,', 'mac')).toBe('Cmd+,')
     expect(chordLabel('Mod-/', 'win')).toBe('Ctrl+/')
   })
+
+  it('renders Tab final keys as Tab with each platform modifier', () => {
+    expect(chordLabel('Mod-Tab', 'win')).toBe('Ctrl+Tab')
+    expect(chordLabel('Mod-Tab', 'mac')).toBe('Cmd+Tab')
+    expect(chordLabel('Mod-Shift-Tab', 'win')).toBe('Ctrl+Shift+Tab')
+    expect(chordLabel('Mod-Shift-Tab', 'mac')).toBe('Cmd+Shift+Tab')
+    expect(labelFor('next-tab', 'win')).toBe('Ctrl+Tab')
+    expect(labelFor('prev-tab', 'mac')).toBe('Cmd+Shift+Tab')
+    expect(labelFor('new-window', 'win')).toBe('Ctrl+Shift+N')
+    expect(labelFor('close-tab', 'win')).toBe('Ctrl+W')
+  })
 })
 
 describe('matches', () => {
@@ -223,6 +252,36 @@ describe('matches', () => {
   it("Ctrl+, matches settings on win (comma key path unaffected)", () => {
     const ctrlComma = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: ',' }
     expect(matches('settings', ctrlComma, 'win')).toBe(true)
+  })
+
+  it('matches new-window separately from new', () => {
+    const ctrlN = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'n' }
+    const ctrlShiftN = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, key: 'N' }
+    expect(matches('new', ctrlN, 'win')).toBe(true)
+    expect(matches('new-window', ctrlN, 'win')).toBe(false)
+    expect(matches('new-window', ctrlShiftN, 'win')).toBe(true)
+    expect(matches('new', ctrlShiftN, 'win')).toBe(false)
+  })
+
+  it('matches close-tab on Mod-w', () => {
+    const ctrlW = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'w' }
+    const cmdW = { ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, key: 'w' }
+    expect(matches('close-tab', ctrlW, 'win')).toBe(true)
+    expect(matches('close-tab', cmdW, 'mac')).toBe(true)
+    expect(matches('close-tab', cmdW, 'win')).toBe(false)
+  })
+
+  it('matches next-tab and prev-tab with Tab key and exact Shift state', () => {
+    const ctrlTab = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: 'Tab' }
+    const ctrlShiftTab = { ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, key: 'Tab' }
+    const cmdTab = { ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, key: 'Tab' }
+    const cmdShiftTab = { ctrlKey: false, metaKey: true, altKey: false, shiftKey: true, key: 'Tab' }
+    expect(matches('next-tab', ctrlTab, 'win')).toBe(true)
+    expect(matches('prev-tab', ctrlTab, 'win')).toBe(false)
+    expect(matches('prev-tab', ctrlShiftTab, 'win')).toBe(true)
+    expect(matches('next-tab', ctrlShiftTab, 'win')).toBe(false)
+    expect(matches('next-tab', cmdTab, 'mac')).toBe(true)
+    expect(matches('prev-tab', cmdShiftTab, 'mac')).toBe(true)
   })
 })
 

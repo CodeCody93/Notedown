@@ -1,8 +1,10 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from '@tauri-apps/api/core'
 import type { KeyBinding } from '@codemirror/view'
-import type { EditorController } from '../editor/editor'
+import type { EditorController, EditorStateSnapshot } from '../editor/editor'
 import { getFileIO } from '../platform'
+import { getPlatformShell } from '../platform/shell'
+import type { PlatformShell, TabDropResult, WindowDocument } from '../platform/shell'
 import type { FileIO, OpenResult } from '../platform/types'
 import {
   SESSION_KEY,
@@ -10,17 +12,35 @@ import {
   clearSession,
   draftKey,
   parseSession,
-  saveDraft,
   shouldRecover,
-  writeSession,
 } from './draft'
+import { createTabs } from './tabs'
+import type { TabDragRelease } from './tabs'
+import {
+  WORKSPACE_LAYOUT_KEY,
+  clearWorkspaceDocDraft,
+  parseWorkspaceLayout,
+  readWorkspaceDocDraft,
+  serializeWorkspaceLayout,
+  writeWorkspaceDocDraft,
+} from './workspacePersistence'
+import type { PersistedWorkspace } from './workspacePersistence'
+import {
+  createWorkspace,
+  newDocId,
+  type DocMode,
+  type DocumentSeed,
+  type WorkspaceDoc,
+  type WorkspaceState,
+  type WorkspaceStore,
+} from './workspace'
 import { classifyImageSrc, inlineMarkdownImagesDetailed, markdownToDocxBytes, markdownToPdfBytesWithImages, markdownToRtf, renderStandaloneHtml } from './export'
 import type { ExportFormat } from './export'
 import { chooseExportFormat, isExportDialogOpen, wireExportDialog } from './exportDialog'
 import { convertToMarkdown, detectFormat, lossSummaryFor } from './import'
 import { confirmImportLosses, isImportDialogOpen, wireImportDialog } from './importDialog'
 import { addRecent, parseRecents, removeRecent } from './recent'
-import { applyTheme, loadSettings, resolveTheme } from './settings'
+import { applyTheme, loadSettings, mergeSettings, resolveTheme } from './settings'
 import type { Settings } from './settings'
 import { appState } from './state'
 import type { CurrentDoc } from './state'
@@ -45,11 +65,46 @@ import type { HtmlCellStep } from '../editor/livePreview'
 import { SHORTCUTS, getPlatform, matches } from './shortcuts'
 
 const AUTOSAVE_DEBOUNCE_MS = 3000
+const LAYOUT_PERSIST_DEBOUNCE_MS = 200
 
 let io: FileIO
-let draftTimer: number | null = null
+let shell: PlatformShell | null = null
+let workspace: WorkspaceStore | null = null
+let tabs: ReturnType<typeof createTabs> | null = null
 let editor: EditorController | null = null
 let navigator: NavigatorController | null = null
+
+// Per-document editor snapshots (CM state/undo/selection/scroll/mode) parked
+// while another tab is active.
+const editorSnapshots = new Map<string, EditorStateSnapshot>()
+
+// Per-document draft autosave timers + bookkeeping (debounced independently per
+// document id so inactive tabs can finish saving their own drafts).
+const draftTimers = new Map<string, number>()
+const draftPendingContent = new Map<string, string>()
+const dirtyDraftIds = new Set<string>()
+
+let activeEditorDocId: string | null = null
+let currentMirrorDocId: string | null = null
+let switchingEditor = false
+let suppressEditorContentSync = false
+let lastKnownMode: DocMode = 'live'
+
+// Layout persistence (metadata only) is debounced and serialized so concurrent
+// writes can never land out of order.
+let layoutStorageKey: string | null = null
+let layoutWriteTimer: number | null = null
+let layoutWriteChain: Promise<void> = Promise.resolve()
+
+// Serialize recents writes too, so rapid opens cannot land out of order.
+let recentsWriteChain: Promise<void> = Promise.resolve()
+
+let windowDestroying = false
+let closeGuardBusy = false
+let systemOpenBusy = false
+let systemOpenQueued = false
+
+let recentsMenuCleanup: (() => void) | null = null
 
 // Last value of the extra-pinned menubar setting, so the subscribe re-renders the
 // menubar only when the setting actually changes (not on every keystroke/state change).
@@ -64,11 +119,6 @@ let lastRecentsJson = ''
 // many times in a live-preview doc.
 const imageCache = new Map<string, string>()
 
-// Tracks the previous doc.dirty so the subscribe can detect the dirty→clean
-// transition (e.g. undo back to the saved content) and drop the autosaved
-// draft. Init false is fine: the subscribe fires only after initApp.
-let lastDirty = false
-
 function basename(path: string): string {
   const base = path.split(/[\\/]/).pop() ?? path
   return base || path
@@ -78,11 +128,6 @@ function byId(id: string): HTMLElement {
   const node = document.getElementById(id)
   if (node === null) throw new Error(`Missing element #${id}`)
   return node
-}
-
-/** Current editor cursor (1-based line/col), or null when the editor is not up yet. */
-function currentCursor(): { line: number; col: number } | null {
-  return editor?.getCursor() ?? null
 }
 
 /**
@@ -104,122 +149,1325 @@ export function getEditor(): EditorController | null {
   return editor
 }
 
-function docFromContent(content: string, path: string | null, name: string, dirty: boolean): CurrentDoc {
-  const { text, hadBom } = stripBom(content)
-  return {
-    path,
-    name,
-    content: text,
-    savedContent: text,
-    dirty,
-    lineEnding: detectLineEnding(text),
-    encoding: hadBom ? 'utf-8-bom' : 'utf-8',
-  }
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
 
-async function confirmDiscard(): Promise<boolean> {
-  const doc = appState.get().doc
-  if (!doc.dirty) return true
-  return io.confirm(`Discard unsaved changes to ${doc.name}?`)
+function currentDefaultMode(): DocMode {
+  return appState.get().settings.defaultMode === 'source' ? 'source' : 'live'
 }
 
-async function newDoc(): Promise<void> {
-  if (!(await confirmDiscard())) return
-  await clearDraft(io, appState.get().doc.path)
-  appState.set({
-    doc: {
-      path: null,
-      name: 'untitled.md',
-      content: '',
-      savedContent: '',
-      dirty: false,
-      lineEnding: 'LF',
-      encoding: 'utf-8',
-    },
-  })
-  await writeSession(io, { path: null, name: 'untitled.md', ts: Date.now(), cursor: currentCursor() })
+function isMultiWindow(): boolean {
+  return shell?.multiWindow === true
 }
 
-async function openDoc(): Promise<void> {
-  if (!(await confirmDiscard())) return
-  const prevPath = appState.get().doc.path
-  let result: OpenResult
+function currentWindowLabel(): string | null {
+  if (!isTauri()) return null
   try {
-    const opened = await io.openFile()
-    if (opened === null) return
-    result = opened
+    return getCurrentWindow().label
+  } catch {
+    return null
+  }
+}
+
+/** Best-effort focus of another window; never throws. */
+function focusWindowSafe(label: string): void {
+  const sh = shell
+  if (sh === null || label === '') return
+  try {
+    void Promise.resolve(sh.focusWindow(label)).catch((err) => {
+      console.warn('focusWindow failed', err)
+    })
   } catch (err) {
-    await showAlert(`Open failed: ${err instanceof Error ? err.message : String(err)}`)
-    return
+    console.warn('focusWindow failed', err)
   }
-  await clearDraft(io, prevPath)
-  appState.set({ doc: docFromContent(result.content, result.path, result.name, false) })
-  const recents = addRecent(appState.get().recents, { path: result.path ?? '', name: result.name })
-  appState.set({ recents })
-  await io.writeRecents(JSON.stringify(recents))
-  await writeSession(io, { path: result.path, name: result.name, ts: Date.now(), cursor: currentCursor() })
 }
 
-async function saveDoc(): Promise<void> {
-  const doc = appState.get().doc
-  if (doc.path === null) {
-    await saveAsDoc()
-    return
+// ---------------------------------------------------------------------------
+// Active-document mirror: WorkspaceDoc -> appState.doc/mode
+// ---------------------------------------------------------------------------
+
+function emptyCurrentDoc(): CurrentDoc {
+  return {
+    path: null,
+    name: 'untitled.md',
+    content: '',
+    savedContent: '',
+    dirty: false,
+    lineEnding: 'LF',
+    encoding: 'utf-8',
   }
-  const saved = await io.saveFile(doc.path, doc.content)
-  if (saved === null) return
-  appState.set({ doc: { ...doc, dirty: false, savedContent: doc.content } })
-  const recents = addRecent(appState.get().recents, { path: doc.path, name: doc.name })
-  appState.set({ recents })
-  await io.writeRecents(JSON.stringify(recents))
-  await clearDraft(io, doc.path)
-  await writeSession(io, { path: doc.path, name: doc.name, ts: Date.now(), cursor: currentCursor() })
 }
 
-async function saveAsDoc(): Promise<void> {
-  const doc = appState.get().doc
-  const saved = await io.saveFile(doc.path, doc.content, doc.name, { alwaysPick: true })
-  if (saved === null) return
-  const newName = basename(saved)
-  appState.set({ doc: { ...doc, path: saved, name: newName, dirty: false, savedContent: doc.content } })
-  const recents = addRecent(appState.get().recents, { path: saved, name: newName })
-  appState.set({ recents })
-  await io.writeRecents(JSON.stringify(recents))
-  if (doc.path !== null) await clearDraft(io, doc.path)
-  await writeSession(io, { path: saved, name: newName, ts: Date.now(), cursor: currentCursor() })
+function toCurrentDoc(doc: WorkspaceDoc): CurrentDoc {
+  return {
+    path: doc.path,
+    name: doc.name,
+    content: doc.content,
+    savedContent: doc.savedContent,
+    dirty: doc.dirty,
+    lineEnding: doc.lineEnding,
+    encoding: doc.encoding,
+  }
+}
+
+function currentDocsEqual(a: CurrentDoc, b: CurrentDoc): boolean {
+  return (
+    a.path === b.path &&
+    a.name === b.name &&
+    a.content === b.content &&
+    a.savedContent === b.savedContent &&
+    a.dirty === b.dirty &&
+    a.lineEnding === b.lineEnding &&
+    a.encoding === b.encoding
+  )
 }
 
 /**
- * Read `path` and install it as the current document, updating recents and the
- * session. Does not prompt for unsaved changes — callers run confirmDiscard()
- * first. Returns false when the file cannot be read (caller owns the error UI).
+ * Mirror the workspace's active document (or a harmless blank doc when the
+ * workspace is transiently empty) into appState.doc / appState.mode. Skips
+ * redundant notifications so existing status/title/navigator subscribers stay
+ * quiet on unrelated updates.
  */
-async function loadDocumentFromPath(path: string): Promise<boolean> {
-  let content: string
+function publishActiveMirror(activeOverride?: WorkspaceDoc | null): void {
+  const active = activeOverride !== undefined ? activeOverride : (workspace?.active() ?? null)
+  currentMirrorDocId = active !== null ? active.id : null
+  const nextDoc = active !== null ? toCurrentDoc(active) : emptyCurrentDoc()
+  const nextMode: DocMode = active !== null ? active.mode : lastKnownMode
+  if (active !== null) lastKnownMode = active.mode
+  const current = appState.get()
+  if (current.mode !== nextMode || !currentDocsEqual(current.doc, nextDoc)) {
+    appState.set({ doc: nextDoc, mode: nextMode })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Draft autosave (per document id)
+// ---------------------------------------------------------------------------
+
+function cancelDraftTimer(id: string): void {
+  const timer = draftTimers.get(id)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    draftTimers.delete(id)
+  }
+  draftPendingContent.delete(id)
+}
+
+function flushDraftNow(doc: WorkspaceDoc): void {
+  cancelDraftTimer(doc.id)
+  if (!doc.dirty) return
+  dirtyDraftIds.add(doc.id)
+  void writeWorkspaceDocDraft(io, doc).catch((err) => {
+    console.warn('Draft save failed', err)
+  })
+}
+
+function clearDraftNow(id: string): void {
+  cancelDraftTimer(id)
+  dirtyDraftIds.delete(id)
+  void clearWorkspaceDocDraft(io, id).catch((err) => {
+    console.warn('Draft clear failed', err)
+  })
+}
+
+function scheduleDraftSave(docId: string): void {
+  const doc = workspace?.getDoc(docId)
+  if (doc === undefined || !doc.dirty) return
+  const existing = draftTimers.get(docId)
+  // Cursor-only or metadata-only notifications leave the content unchanged:
+  // keep the existing timer instead of pushing the deadline forever.
+  if (existing !== undefined && draftPendingContent.get(docId) === doc.content) return
+  if (existing !== undefined) clearTimeout(existing)
+  draftPendingContent.set(docId, doc.content)
+  dirtyDraftIds.add(docId)
+  const timer = window.setTimeout(() => {
+    draftTimers.delete(docId)
+    draftPendingContent.delete(docId)
+    const current = workspace?.getDoc(docId)
+    if (current === undefined || !current.dirty) return
+    void writeWorkspaceDocDraft(io, current).catch((err) => {
+      console.warn('Draft save failed', err)
+    })
+  }, AUTOSAVE_DEBOUNCE_MS)
+  draftTimers.set(docId, timer)
+}
+
+function syncDraftSchedulingForActive(doc: WorkspaceDoc | null): void {
+  if (doc === null) return
+  const autosave = appState.get().settings.autosaveDrafts
+  if (doc.dirty) {
+    if (autosave) scheduleDraftSave(doc.id)
+    else cancelDraftTimer(doc.id)
+    return
+  }
+  cancelDraftTimer(doc.id)
+  if (dirtyDraftIds.has(doc.id)) {
+    dirtyDraftIds.delete(doc.id)
+    void clearWorkspaceDocDraft(io, doc.id).catch((err) => {
+      console.warn('Draft clear failed', err)
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Layout persistence (per window, metadata only)
+// ---------------------------------------------------------------------------
+
+function writeLayoutSnapshot(): void {
+  const key = layoutStorageKey
+  if (key === null) return
+  layoutWriteChain = layoutWriteChain
+    .then(async () => {
+      const ws = workspace
+      if (ws === null) return
+      try {
+        await io.writeDraft(key, serializeWorkspaceLayout(ws.getState()))
+      } catch (err) {
+        console.warn('Workspace layout save failed', err)
+      }
+    })
+    .catch(() => {
+      // Errors are already logged inside the chain.
+    })
+}
+
+function scheduleLayoutPersist(): void {
+  if (layoutStorageKey === null) return
+  if (layoutWriteTimer !== null) clearTimeout(layoutWriteTimer)
+  layoutWriteTimer = window.setTimeout(() => {
+    layoutWriteTimer = null
+    writeLayoutSnapshot()
+  }, LAYOUT_PERSIST_DEBOUNCE_MS)
+}
+
+async function persistLayoutNow(): Promise<void> {
+  if (layoutWriteTimer !== null) {
+    clearTimeout(layoutWriteTimer)
+    layoutWriteTimer = null
+  }
+  writeLayoutSnapshot()
+  try {
+    await layoutWriteChain
+  } catch {
+    // Errors are already logged inside the chain.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WindowDocument conversion helpers (tab transfers / new-window opens)
+// ---------------------------------------------------------------------------
+
+function toWindowDocument(doc: WorkspaceDoc): WindowDocument {
+  return {
+    id: doc.id,
+    path: doc.path,
+    name: doc.name,
+    content: doc.content,
+    savedContent: doc.savedContent,
+    dirty: doc.dirty,
+    lineEnding: doc.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
+    encoding: doc.encoding,
+    mode: doc.mode === 'source' ? 'source' : 'live',
+    cursor: { line: doc.cursor.line, col: doc.cursor.col },
+  }
+}
+
+function windowDocumentFromContent(opts: {
+  content: string
+  path: string | null
+  name: string
+  dirty?: boolean
+  mode?: DocMode
+  id?: string
+}): WindowDocument {
+  const { text, hadBom } = stripBom(opts.content)
+  return {
+    id: opts.id ?? newDocId(),
+    path: opts.path,
+    name: opts.name,
+    content: text,
+    savedContent: text,
+    dirty: opts.dirty === true,
+    lineEnding: detectLineEnding(text),
+    encoding: hadBom ? 'utf-8-bom' : 'utf-8',
+    mode: opts.mode === 'source' ? 'source' : 'live',
+    cursor: { line: 1, col: 1 },
+  }
+}
+
+function documentSeedFromWindowDocument(doc: WindowDocument): DocumentSeed {
+  return {
+    id: doc.id,
+    path: doc.path,
+    name: doc.name,
+    content: doc.content,
+    savedContent: doc.savedContent,
+    dirty: doc.dirty,
+    lineEnding: doc.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
+    encoding: typeof doc.encoding === 'string' && doc.encoding !== '' ? doc.encoding : 'utf-8',
+    mode: doc.mode === 'source' ? 'source' : 'live',
+    cursor: { line: doc.cursor.line, col: doc.cursor.col },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Editor switching
+// ---------------------------------------------------------------------------
+
+function applyEditorWindowSettings(settings: Settings): void {
+  if (editor === null) return
+  editor.setWrapping(settings.lineWrapping)
+  editor.setFontSize(settings.fontSize)
+  editor.setLineHeight(settings.lineHeight)
+  editor.setSpellCheck(settings.spellCheck ?? true)
+}
+
+function captureEditorSnapshot(id: string): void {
+  if (editor === null) return
+  editorSnapshots.set(id, editor.captureState())
+}
+
+/**
+ * Switch the shared editor to `target` (or park the editor when null). Captures
+ * the outgoing snapshot + cursor, flushes its draft, publishes the target mirror
+ * with content sync suppressed, then restores the target snapshot (or
+ * initializes fresh content/history/cursor).
+ */
+function handleActiveChange(target: WorkspaceDoc | null): void {
+  const ws = workspace
+  if (ws === null) return
+  const ed = editor
+  switchingEditor = true
+  suppressEditorContentSync = true
+  try {
+    const prevId = activeEditorDocId
+    if (ed !== null && prevId !== null && prevId !== (target?.id ?? null)) {
+      const prevDoc = ws.getDoc(prevId)
+      if (prevDoc !== undefined) {
+        try {
+          ws.setCursor(prevId, ed.getCursor())
+          captureEditorSnapshot(prevId)
+          const latestPrev = ws.getDoc(prevId) ?? prevDoc
+          flushDraftNow(latestPrev)
+        } catch (err) {
+          console.warn('Capturing tab state failed', err)
+        }
+      } else {
+        editorSnapshots.delete(prevId)
+        cancelDraftTimer(prevId)
+      }
+    }
+    if (target === null) {
+      activeEditorDocId = null
+      publishActiveMirror(null)
+      return
+    }
+    activeEditorDocId = target.id
+    lastKnownMode = target.mode
+    publishActiveMirror(target)
+    if (ed !== null) {
+      const snap = editorSnapshots.get(target.id)
+      let restored = false
+      if (snap !== undefined && snap.state.doc.toString() === target.content) {
+        try {
+          ed.restoreState(snap, target.mode)
+          restored = true
+        } catch (err) {
+          console.warn('Restoring tab state failed; reinitializing', err)
+          editorSnapshots.delete(target.id)
+        }
+      }
+      if (!restored) {
+        editorSnapshots.delete(target.id)
+        ed.setMode(target.mode)
+        ed.setContent(target.content)
+        ed.resetHistory()
+        ed.setCursor(target.cursor.line, target.cursor.col)
+      } else {
+        ed.setMode(target.mode)
+      }
+      applyEditorWindowSettings(appState.get().settings)
+      try {
+        ws.setCursor(target.id, ed.getCursor())
+      } catch (err) {
+        console.warn('Cursor sync failed', err)
+      }
+    }
+  } finally {
+    suppressEditorContentSync = false
+    switchingEditor = false
+  }
+}
+
+function applyWorkspaceState(state: WorkspaceState): void {
+  const activeDoc = state.docs.find((d) => d.id === state.activeId) ?? state.docs[0] ?? null
+  const targetId = activeDoc !== null ? activeDoc.id : null
+  if (targetId !== activeEditorDocId) {
+    handleActiveChange(activeDoc)
+  } else if (activeDoc !== null) {
+    if (appState.get().mode !== activeDoc.mode) {
+      editor?.setMode(activeDoc.mode)
+    }
+    publishActiveMirror(activeDoc)
+    const ed = editor
+    if (
+      ed !== null &&
+      !suppressEditorContentSync &&
+      !switchingEditor &&
+      ed.getContent() !== activeDoc.content
+    ) {
+      suppressEditorContentSync = true
+      try {
+        if (ed.setContent(activeDoc.content)) ed.resetHistory()
+      } finally {
+        suppressEditorContentSync = false
+      }
+    }
+  } else {
+    publishActiveMirror(null)
+  }
+  syncDraftSchedulingForActive(activeDoc)
+  scheduleLayoutPersist()
+}
+
+// Re-entrancy loop: workspace notifications can fire while applyWorkspaceState
+// (or handleActiveChange) is mid-flight (e.g. cursor sync). Coalesce to the
+// latest state and apply once more after the current pass completes.
+let syncingWorkspace = false
+let pendingWorkspaceState: WorkspaceState | null = null
+
+function onWorkspaceState(state: WorkspaceState): void {
+  if (syncingWorkspace) {
+    pendingWorkspaceState = state
+    return
+  }
+  syncingWorkspace = true
+  let current: WorkspaceState | null = state
+  try {
+    while (current !== null) {
+      pendingWorkspaceState = null
+      applyWorkspaceState(current)
+      current = pendingWorkspaceState
+    }
+  } finally {
+    syncingWorkspace = false
+  }
+}
+
+function activateWorkspaceDoc(id: string): void {
+  const ws = workspace
+  if (ws === null) return
+  if (ws.getState().activeId === id) {
+    publishActiveMirror()
+    return
+  }
+  ws.setActive(id)
+}
+
+function newTab(): void {
+  const ws = workspace
+  if (ws === null) return
+  ws.createUntitled(undefined, currentDefaultMode())
+  editor?.focus()
+}
+
+function cycleTab(delta: number): void {
+  const ws = workspace
+  if (ws === null) return
+  const { docs, activeId } = ws.getState()
+  if (docs.length === 0) return
+  const index = docs.findIndex((d) => d.id === activeId)
+  const nextIndex =
+    index === -1 ? (delta > 0 ? 0 : docs.length - 1) : (index + delta + docs.length) % docs.length
+  const target = docs[nextIndex]
+  if (target !== undefined && target.id !== activeId) {
+    ws.setActive(target.id)
+    editor?.focus()
+  }
+}
+
+function removeWorkspaceTab(id: string): void {
+  const ws = workspace
+  if (ws === null) return
+  editorSnapshots.delete(id)
+  clearDraftNow(id)
+  ws.close(id)
+}
+
+// ---------------------------------------------------------------------------
+// Recents
+// ---------------------------------------------------------------------------
+
+function persistRecents(json: string): Promise<void> {
+  recentsWriteChain = recentsWriteChain
+    .then(() => io.writeRecents(json))
+    .catch((err) => {
+      console.warn('Recents save failed', err)
+    })
+  return recentsWriteChain
+}
+
+function recordRecent(path: string, name: string): void {
+  const entryName = name.trim() !== '' ? name : basename(path)
+  const recents = addRecent(appState.get().recents, { path, name: entryName })
+  appState.set({ recents })
+  void persistRecents(JSON.stringify(recents))
+}
+
+// ---------------------------------------------------------------------------
+// Save / Save As (scoped to a captured document id)
+// ---------------------------------------------------------------------------
+
+async function afterDocumentSaved(
+  id: string,
+  savedContent: string,
+  savedPath: string | null,
+  savedName: string | null,
+  previousPath: string | null,
+  updatePath: boolean,
+): Promise<void> {
+  const ws = workspace
+  if (ws === null) return
+  if (ws.getDoc(id) === undefined) {
+    // Tab closed while the save was in flight: release a newly claimed path so
+    // it does not stay owned by this window with no tab referencing it.
+    if (
+      updatePath &&
+      savedPath !== null &&
+      previousPath !== savedPath &&
+      shell !== null
+    ) {
+      try {
+        await shell.releaseFile(savedPath)
+      } catch (err) {
+        console.warn('releaseFile failed', err)
+      }
+    }
+    return
+  }
+  const currentBefore = ws.getDoc(id)
+  if (currentBefore !== undefined && currentBefore.content !== savedContent) {
+    // Edits happened while the save was in flight: update savedContent (and
+    // path/name for Save As) while keeping dirty true. Workspace.updateContent
+    // short-circuits when the content string is unchanged, so rebuild through
+    // replaceAll with the target doc explicitly dirty (all other docs keep their
+    // flags/baseline).
+    const docs = ws.getState().docs.map((d) => {
+      if (d.id !== id) return d
+      const next: WorkspaceDoc = {
+        ...d,
+        savedContent,
+        dirty: true,
+        path: updatePath && savedPath !== null ? savedPath : d.path,
+        name: updatePath && savedName !== null ? savedName : d.name,
+      }
+      return next
+    })
+    ws.replaceAll(docs, ws.getState().activeId)
+  } else {
+    const payload: { content: string; path?: string | null; name?: string } = { content: savedContent }
+    if (updatePath && savedPath !== null) {
+      payload.path = savedPath
+      if (savedName !== null) payload.name = savedName
+    }
+    ws.markSaved(id, payload)
+  }
+  const latest = ws.getDoc(id)
+  if (latest !== undefined) {
+    if (latest.dirty) {
+      flushDraftNow(latest)
+    } else {
+      cancelDraftTimer(id)
+      dirtyDraftIds.delete(id)
+      try {
+        await clearWorkspaceDocDraft(io, id)
+      } catch (err) {
+        console.warn('Draft clear failed', err)
+      }
+    }
+  }
+  if (
+    updatePath &&
+    previousPath !== null &&
+    savedPath !== null &&
+    previousPath !== savedPath &&
+    shell !== null
+  ) {
+    try {
+      await shell.releaseFile(previousPath)
+    } catch (err) {
+      console.warn('releaseFile failed', err)
+    }
+  }
+  if (latest !== undefined && savedPath !== null) {
+    recordRecent(savedPath, savedName ?? latest.name)
+  }
+}
+
+async function saveDoc(targetId?: string): Promise<void> {
+  const ws = workspace
+  if (ws === null) return
+  const id = targetId ?? ws.getState().activeId
+  const doc = ws.getDoc(id)
+  if (doc === undefined) return
+  if (doc.path === null) {
+    await saveAsDoc(id)
+    return
+  }
+  const originalPath = doc.path
+  const savedContent = doc.content
+  let saved: string | null = null
+  try {
+    saved = await io.saveFile(originalPath, savedContent)
+  } catch (err) {
+    await showAlert(`Save failed: ${errMessage(err)}`)
+    return
+  }
+  if (saved === null) return
+  await afterDocumentSaved(id, savedContent, originalPath, null, originalPath, false)
+}
+
+async function saveAsDoc(targetId?: string): Promise<void> {
+  const ws = workspace
+  if (ws === null) return
+  const id = targetId ?? ws.getState().activeId
+  const doc = ws.getDoc(id)
+  if (doc === undefined) return
+  const originalPath = doc.path
+  const savedContent = doc.content
+  const suggestedName = doc.name
+  // Path newly claimed for this window by beforeWrite (never originalPath,
+  // which the window already owns). Released on any failure before the save
+  // commits, unless afterDocumentSaved takes over releasing savedPath.
+  let claimedPath: string | null = null
+  const releaseFreshClaim = async (): Promise<void> => {
+    const fresh = claimedPath
+    if (fresh === null) return
+    claimedPath = null
+    const sh = shell
+    if (sh === null) return
+    try {
+      await sh.releaseFile(fresh)
+    } catch (err) {
+      console.warn('releaseFile failed', err)
+    }
+  }
+
+  const beforeWrite = async (candidate: string): Promise<boolean> => {
+    const wsNow = workspace
+    if (wsNow === null) return false
+    // a. Never write to a path another tab in this workspace already owns.
+    const duplicate = wsNow
+      .getState()
+      .docs.find((d) => d.id !== id && d.path !== null && d.path === candidate)
+    if (duplicate !== undefined) {
+      await showAlert(`"${basename(candidate)}" is already open in another tab.`)
+      return false
+    }
+
+    // b. Claim the path before any bytes are written so another window cannot
+    // own it while this window overwrites it.
+    const sh = shell
+    if (sh !== null) {
+      let owner: string | null = null
+      let claimSucceeded = false
+      try {
+        owner = await sh.claimFile(candidate)
+        claimSucceeded = true
+      } catch (err) {
+        console.warn('File claim failed', err)
+      }
+      if (owner !== null) {
+        await showAlert(`"${basename(candidate)}" is already open in another window.`)
+        focusWindowSafe(owner)
+        return false
+      }
+      const freshClaim = claimSucceeded && candidate !== originalPath
+      if (freshClaim) claimedPath = candidate
+
+      // The workspace may have gained a duplicate while claimFile was in
+      // flight. Release a freshly acquired claim if so (originalPath is
+      // already owned by this window and must not be released).
+      const wsAfterClaim = workspace
+      const duplicateAfter =
+        wsAfterClaim === null
+          ? undefined
+          : wsAfterClaim
+              .getState()
+              .docs.find((d) => d.id !== id && d.path !== null && d.path === candidate)
+      if (wsAfterClaim === null || duplicateAfter !== undefined) {
+        if (freshClaim) await releaseFreshClaim()
+        if (duplicateAfter !== undefined) {
+          await showAlert(`"${basename(candidate)}" is already open in another tab.`)
+        }
+        return false
+      }
+    }
+    return true
+  }
+
+  let saved: string | null = null
+  try {
+    saved = await io.saveFile(originalPath, savedContent, suggestedName, {
+      alwaysPick: true,
+      beforeWrite,
+    })
+  } catch (err) {
+    // The backend may have claimed a fresh path before failing to write.
+    await releaseFreshClaim()
+    await showAlert(`Save failed: ${errMessage(err)}`)
+    return
+  }
+  if (saved === null) {
+    // Cancelled/failed after beforeWrite (e.g. unexpected error): release any
+    // fresh claim that is not backing the document.
+    await releaseFreshClaim()
+    return
+  }
+  const newName = basename(saved)
+
+  const wsNow = workspace
+  if (wsNow === null) return
+  if (wsNow.getDoc(id) === undefined) {
+    // Tab closed while the save was in flight; release the fresh claim.
+    await releaseFreshClaim()
+    return
+  }
+  // Defense-in-depth for backends/mocks that did not run beforeWrite: never
+  // mark the doc saved to a duplicate path or a path owned elsewhere.
+  const duplicate = wsNow
+    .getState()
+    .docs.find((d) => d.id !== id && d.path !== null && d.path === saved)
+  if (duplicate !== undefined) {
+    if (claimedPath === saved) await releaseFreshClaim()
+    await showAlert(`"${newName}" is already open in another tab.`)
+    return
+  }
+
+  if (shell !== null && claimedPath !== saved) {
+    if (claimedPath !== null) await releaseFreshClaim()
+    let owner: string | null = null
+    let claimSucceeded = false
+    try {
+      owner = await shell.claimFile(saved)
+      claimSucceeded = true
+    } catch (err) {
+      console.warn('File claim failed', err)
+    }
+    if (owner !== null) {
+      await showAlert(`"${newName}" is already open in another window.`)
+      focusWindowSafe(owner)
+      return
+    }
+    if (claimSucceeded && saved !== originalPath) claimedPath = saved
+  }
+
+  const wsAfterClaim = workspace
+  if (wsAfterClaim === null) return
+  if (wsAfterClaim.getDoc(id) === undefined) {
+    // Tab closed while the claim was in flight; release the fresh claim.
+    await releaseFreshClaim()
+    return
+  }
+  const duplicateAfter = wsAfterClaim
+    .getState()
+    .docs.find((d) => d.id !== id && d.path !== null && d.path === saved)
+  if (duplicateAfter !== undefined) {
+    if (claimedPath === saved) await releaseFreshClaim()
+    await showAlert(`"${newName}" is already open in another tab.`)
+    return
+  }
+  await afterDocumentSaved(id, savedContent, saved, newName, originalPath, true)
+}
+
+// ---------------------------------------------------------------------------
+// Discard confirmation / window closing
+// ---------------------------------------------------------------------------
+
+async function confirmDiscardDoc(doc: { name: string; dirty: boolean }): Promise<boolean> {
+  if (!doc.dirty) return true
+  try {
+    return await io.confirm(`Discard unsaved changes to ${doc.name}?`)
+  } catch (err) {
+    console.warn('Confirm dialog failed', err)
+    return false
+  }
+}
+
+function hasDirtyDocs(): boolean {
+  const ws = workspace
+  if (ws === null) return appState.get().doc.dirty
+  return ws.getState().docs.some((d) => d.dirty)
+}
+
+async function destroyCurrentWindow(reason: string): Promise<void> {
+  if (windowDestroying) return
+  windowDestroying = true
+  try {
+    await getCurrentWindow().destroy()
+  } catch (err) {
+    windowDestroying = false
+    console.warn(
+      `[close-guard] destroy failed (${reason}) — check desktop.json window permissions`,
+      err,
+    )
+  }
+}
+
+async function closeTab(id: string): Promise<void> {
+  const ws = workspace
+  if (ws === null) return
+  const doc = ws.getDoc(id)
+  if (doc === undefined) return
+  if (!(await confirmDiscardDoc(doc))) return
+  const wsNow = workspace
+  if (wsNow === null) return
+  const current = wsNow.getDoc(id)
+  if (current === undefined) return
+  const wasActive = wsNow.getState().activeId === id
+  const pathToRelease = current.path
+  editorSnapshots.delete(id)
+  clearDraftNow(id)
+  if (pathToRelease !== null && shell !== null) {
+    try {
+      void Promise.resolve(shell.releaseFile(pathToRelease)).catch((err) => {
+        console.warn('releaseFile failed', err)
+      })
+    } catch (err) {
+      console.warn('releaseFile failed', err)
+    }
+  }
+  const result = wsNow.close(id)
+  if (result === null) return
+  if (wasActive && result.activeId !== '') editor?.focus()
+  if (wsNow.getState().docs.length === 0) {
+    if (isMultiWindow() && isTauri()) {
+      await persistLayoutNow()
+      await destroyCurrentWindow('last-tab-closed')
+    } else {
+      wsNow.createUntitled(undefined, currentDefaultMode())
+      editor?.focus()
+    }
+  }
+}
+
+async function confirmDiscardAllDocs(): Promise<boolean> {
+  const docs = workspace?.getState().docs ?? []
+  for (const doc of docs) {
+    if (!doc.dirty) continue
+    const ok = await confirmDiscardDoc(doc)
+    if (!ok) return false
+  }
+  return true
+}
+
+async function prepareForWindowClose(): Promise<void> {
+  const docs = workspace?.getState().docs ?? []
+  for (const doc of docs) {
+    cancelDraftTimer(doc.id)
+    dirtyDraftIds.delete(doc.id)
+    editorSnapshots.delete(doc.id)
+    if (doc.dirty) {
+      try {
+        await clearWorkspaceDocDraft(io, doc.id)
+      } catch (err) {
+        console.warn('Draft clear failed', err)
+      }
+    }
+    if (doc.path !== null && shell !== null) {
+      try {
+        await shell.releaseFile(doc.path)
+      } catch (err) {
+        console.warn('releaseFile failed', err)
+      }
+    }
+  }
+  await persistLayoutNow()
+}
+
+// ---------------------------------------------------------------------------
+// Workspace restore (bootstrap / persisted layout / legacy session)
+// ---------------------------------------------------------------------------
+
+async function seedFromBootstrap(doc: WindowDocument): Promise<WorkspaceStore> {
+  const ws = createWorkspace()
+  try {
+    const added = ws.addDocument(documentSeedFromWindowDocument(doc))
+    if (added.doc.dirty) {
+      dirtyDraftIds.add(added.doc.id)
+      void writeWorkspaceDocDraft(io, added.doc).catch((err) => {
+        console.warn('Draft save failed', err)
+      })
+    } else {
+      clearDraftNow(added.doc.id)
+    }
+  } catch (err) {
+    console.warn('Bootstrap document failed', err)
+    ws.createUntitled(undefined, currentDefaultMode())
+  }
+  if (ws.getState().docs.length === 0) ws.createUntitled(undefined, currentDefaultMode())
+  return ws
+}
+
+async function restoreLayout(layout: PersistedWorkspace): Promise<WorkspaceStore | null> {
+  const ws = createWorkspace()
+  const missing: string[] = []
+  for (const tab of layout.tabs) {
+    let draft: string | null = null
+    try {
+      draft = await readWorkspaceDocDraft(io, tab.id)
+    } catch (err) {
+      console.warn('Draft read failed', err)
+      draft = null
+    }
+
+    if (tab.path !== null) {
+      let diskContent: string | null = null
+      let diskReadFailed = false
+      try {
+        diskContent = await io.readFile(tab.path)
+      } catch {
+        diskReadFailed = true
+      }
+      if (draft !== null) {
+        // Recovered dirty document; disk content (when readable) is the saved
+        // baseline, otherwise the draft itself is the baseline and dirty stays true.
+        if (shell !== null) {
+          try {
+            const owner = await shell.claimFile(tab.path)
+            if (owner !== null) {
+              focusWindowSafe(owner)
+              continue
+            }
+          } catch (err) {
+            console.warn('File claim failed', err)
+          }
+        }
+        ws.addDocument({
+          id: tab.id,
+          path: tab.path,
+          name: tab.name,
+          content: draft,
+          savedContent: diskContent ?? draft,
+          dirty: true,
+          mode: tab.mode,
+          cursor: tab.cursor,
+        })
+        continue
+      }
+      if (diskReadFailed || diskContent === null) {
+        missing.push(tab.path)
+        continue
+      }
+      if (shell !== null) {
+        try {
+          const owner = await shell.claimFile(tab.path)
+          if (owner !== null) {
+            focusWindowSafe(owner)
+            continue
+          }
+        } catch (err) {
+          console.warn('File claim failed', err)
+        }
+      }
+      ws.addDocument({
+        id: tab.id,
+        path: tab.path,
+        name: tab.name,
+        content: diskContent,
+        dirty: false,
+        mode: tab.mode,
+        cursor: tab.cursor,
+      })
+      continue
+    }
+
+    // Untitled tabs: content lives only in a draft. A clean untitled tab with
+    // no meaningful content has nothing to restore and is skipped.
+    if (draft === null) continue
+    if (draft === '' && !tab.dirty) continue
+    ws.addDocument({
+      id: tab.id,
+      path: null,
+      name: tab.name,
+      content: draft,
+      savedContent: draft,
+      dirty: true,
+      mode: tab.mode,
+      cursor: tab.cursor,
+    })
+  }
+
+  if (missing.length > 0) {
+    console.warn('Skipped missing files while restoring workspace:', missing.join(', '))
+  }
+  if (ws.getState().docs.length === 0) return null
+  if (ws.getDoc(layout.activeId) !== undefined) {
+    ws.setActive(layout.activeId)
+  } else {
+    const first = ws.getState().docs[0]
+    if (first !== undefined) ws.setActive(first.id)
+  }
+  return ws
+}
+
+async function restoreLegacyWorkspace(): Promise<WorkspaceStore | null> {
+  let session: ReturnType<typeof parseSession> = null
+  try {
+    session = parseSession(await io.readDraft(SESSION_KEY))
+  } catch (err) {
+    console.warn('Legacy session read failed', err)
+    try {
+      await clearSession(io)
+    } catch {
+      // Ignore cleanup failures.
+    }
+    return null
+  }
+  if (session === null) {
+    try {
+      await clearSession(io)
+    } catch {
+      // Ignore cleanup failures.
+    }
+    return null
+  }
+  let draft: string | null = null
+  try {
+    draft = await io.readDraft(draftKey(session.path))
+  } catch (err) {
+    console.warn('Legacy draft read failed', err)
+  }
+  try {
+    if (shouldRecover(session, draft)) {
+      let recover = false
+      try {
+        recover = await io.confirm(`Recover unsaved changes to ${session.name}?`)
+      } catch (err) {
+        console.warn('Recovery prompt failed', err)
+        recover = false
+      }
+      if (recover) {
+        if (session.path !== null && shell !== null) {
+          try {
+            await shell.claimFile(session.path)
+          } catch (err) {
+            console.warn('File claim failed', err)
+          }
+        }
+        const ws = createWorkspace()
+        const added = ws.addDocument({
+          path: session.path,
+          name: session.name,
+          content: draft ?? '',
+          savedContent: draft ?? '',
+          dirty: true,
+          mode: currentDefaultMode(),
+          cursor: session.cursor ?? { line: 1, col: 1 },
+        })
+        dirtyDraftIds.add(added.doc.id)
+        try {
+          await writeWorkspaceDocDraft(io, added.doc)
+        } catch (err) {
+          console.warn('Draft save failed', err)
+        }
+        try {
+          await clearDraft(io, session.path)
+        } catch (err) {
+          console.warn('Legacy draft clear failed', err)
+        }
+        try {
+          await clearSession(io)
+        } catch (err) {
+          console.warn('Legacy session clear failed', err)
+        }
+        return ws
+      }
+      try {
+        await clearDraft(io, session.path)
+      } catch (err) {
+        console.warn('Legacy draft clear failed', err)
+      }
+    }
+    try {
+      await clearSession(io)
+    } catch (err) {
+      console.warn('Legacy session clear failed', err)
+    }
+    return null
+  } catch (err) {
+    console.warn('Legacy recovery failed', err)
+    try {
+      await clearSession(io)
+    } catch {
+      // Ignore cleanup failures.
+    }
+    return null
+  }
+}
+
+async function initializeWorkspace(
+  bootstrap: WindowDocument | null,
+  isMainWindow: boolean,
+): Promise<WorkspaceStore> {
+  try {
+    if (bootstrap !== null) return await seedFromBootstrap(bootstrap)
+    if (isMainWindow) {
+      let rawLayout: string | null = null
+      try {
+        rawLayout = await io.readDraft(WORKSPACE_LAYOUT_KEY)
+      } catch {
+        rawLayout = null
+      }
+      const layout = parseWorkspaceLayout(rawLayout)
+      if (layout !== null) {
+        const restored = await restoreLayout(layout)
+        if (restored !== null) return restored
+      } else {
+        const legacy = await restoreLegacyWorkspace()
+        if (legacy !== null) return legacy
+      }
+    }
+  } catch (err) {
+    console.warn('Workspace initialization failed', err)
+  }
+  const ws = createWorkspace()
+  ws.createUntitled(undefined, currentDefaultMode())
+  return ws
+}
+
+// ---------------------------------------------------------------------------
+// File open (tab / window destinations)
+// ---------------------------------------------------------------------------
+
+type OpenDestination = 'tab' | 'window'
+
+interface OpenedFileContent {
+  content: string
+  path: string | null
+  name: string
+}
+
+type OpenOutcome =
+  | { status: 'opened' | 'activated' | 'owner-focused' }
+  | { status: 'missing' }
+  | { status: 'failed'; message: string }
+  | { status: 'unsupported' }
+
+function resolveOpenDestination(explicit?: OpenDestination): OpenDestination {
+  if (!isMultiWindow()) return 'tab'
+  if (explicit !== undefined) return explicit
+  return appState.get().settings.openDestination === 'window' ? 'window' : 'tab'
+}
+
+async function openContentInTab(file: OpenedFileContent): Promise<OpenOutcome> {
+  const ws = workspace
+  if (ws === null) return { status: 'failed', message: 'Workspace is not ready.' }
+  if (file.path !== null) {
+    const existing = ws.findByPath(file.path)
+    if (existing !== undefined) {
+      activateWorkspaceDoc(existing.id)
+      editor?.focus()
+      recordRecent(file.path, existing.name !== '' ? existing.name : file.name)
+      return { status: 'activated' }
+    }
+  }
+  if (file.path !== null && shell !== null) {
+    try {
+      const owner = await shell.claimFile(file.path)
+      if (owner !== null) {
+        focusWindowSafe(owner)
+        recordRecent(file.path, file.name)
+        return { status: 'owner-focused' }
+      }
+    } catch (err) {
+      console.warn('File claim failed', err)
+    }
+  }
+  const newId = newDocId()
+  try {
+    await clearWorkspaceDocDraft(io, newId)
+  } catch (err) {
+    console.warn('Draft clear failed', err)
+  }
+  const wsNow = workspace
+  if (wsNow === null) return { status: 'failed', message: 'Workspace is not ready.' }
+  if (file.path !== null) {
+    const existing = wsNow.findByPath(file.path)
+    if (existing !== undefined) {
+      activateWorkspaceDoc(existing.id)
+      editor?.focus()
+      recordRecent(file.path, existing.name !== '' ? existing.name : file.name)
+      return { status: 'activated' }
+    }
+  }
+  const active = wsNow.active()
+  if (
+    active !== null &&
+    active.path === null &&
+    !active.dirty &&
+    active.content === '' &&
+    active.savedContent === ''
+  ) {
+    removeWorkspaceTab(active.id)
+  }
+  const wsLatest = workspace
+  if (wsLatest === null) return { status: 'failed', message: 'Workspace is not ready.' }
+  let added: { doc: WorkspaceDoc; existing: boolean }
+  try {
+    added = wsLatest.addDocument({
+      id: newId,
+      path: file.path,
+      name: file.name,
+      content: file.content,
+      dirty: false,
+      mode: currentDefaultMode(),
+    })
+  } catch (err) {
+    return { status: 'failed', message: errMessage(err) }
+  }
+  if (file.path !== null) {
+    recordRecent(file.path, added.doc.name !== '' ? added.doc.name : file.name)
+  }
+  editor?.focus()
+  return { status: added.existing ? 'activated' : 'opened' }
+}
+
+async function openPathInTab(path: string, preferredName?: string): Promise<OpenOutcome> {
+  const ws = workspace
+  if (ws === null) return { status: 'failed', message: 'Workspace is not ready.' }
+  const existing = ws.findByPath(path)
+  if (existing !== undefined) {
+    activateWorkspaceDoc(existing.id)
+    editor?.focus()
+    recordRecent(path, preferredName !== undefined && preferredName.trim() !== '' ? preferredName : existing.name)
+    return { status: 'activated' }
+  }
+  let content = ''
   try {
     content = await io.readFile(path)
   } catch (err) {
     console.warn('Open failed', err)
-    return false
+    return { status: 'missing' }
   }
-  const prevDocPath = appState.get().doc.path
-  const prevRecents = appState.get().recents
-  const entry = prevRecents.find((r) => r.path === path)
-  const name = entry?.name ?? basename(path)
-  if (prevDocPath !== null) await clearDraft(io, prevDocPath)
-  appState.set({ doc: docFromContent(content, path, name, false) })
-  const recents = addRecent(prevRecents, { path, name })
-  appState.set({ recents })
-  await io.writeRecents(JSON.stringify(recents))
-  await writeSession(io, { path, name, ts: Date.now(), cursor: currentCursor() })
-  return true
+  const name = preferredName !== undefined && preferredName.trim() !== '' ? preferredName : basename(path)
+  return openContentInTab({ content, path, name })
 }
 
-async function openRecent(path: string): Promise<void> {
-  if (!(await confirmDiscard())) return
+async function openContentInNewWindow(file: OpenedFileContent): Promise<OpenOutcome> {
+  const sh = shell
+  if (sh === null || !sh.multiWindow) return { status: 'unsupported' }
+  const ws = workspace
+  if (ws === null) return { status: 'failed', message: 'Workspace is not ready.' }
+  if (file.path !== null) {
+    const existing = ws.findByPath(file.path)
+    if (existing !== undefined) {
+      activateWorkspaceDoc(existing.id)
+      editor?.focus()
+      recordRecent(file.path, existing.name !== '' ? existing.name : file.name)
+      return { status: 'activated' }
+    }
+  }
+  const newId = newDocId()
+  try {
+    await clearWorkspaceDocDraft(io, newId)
+  } catch (err) {
+    console.warn('Draft clear failed', err)
+  }
+  const wsNow = workspace
+  if (wsNow !== null && file.path !== null) {
+    const existing = wsNow.findByPath(file.path)
+    if (existing !== undefined) {
+      activateWorkspaceDoc(existing.id)
+      editor?.focus()
+      recordRecent(file.path, existing.name !== '' ? existing.name : file.name)
+      return { status: 'activated' }
+    }
+  }
+  const doc = windowDocumentFromContent({
+    id: newId,
+    content: file.content,
+    path: file.path,
+    name: file.name,
+    dirty: false,
+    mode: currentDefaultMode(),
+  })
+  try {
+    await sh.openInNewWindow(doc)
+  } catch (err) {
+    return { status: 'failed', message: errMessage(err) }
+  }
+  if (file.path !== null) recordRecent(file.path, file.name)
+  return { status: 'opened' }
+}
+
+async function openPathInNewWindow(path: string, preferredName?: string): Promise<OpenOutcome> {
+  const sh = shell
+  if (sh === null || !sh.multiWindow) return { status: 'unsupported' }
+  const ws = workspace
+  if (ws === null) return { status: 'failed', message: 'Workspace is not ready.' }
+  const existing = ws.findByPath(path)
+  if (existing !== undefined) {
+    activateWorkspaceDoc(existing.id)
+    editor?.focus()
+    recordRecent(
+      path,
+      preferredName !== undefined && preferredName.trim() !== '' ? preferredName : existing.name,
+    )
+    return { status: 'activated' }
+  }
+  let content = ''
+  try {
+    content = await io.readFile(path)
+  } catch (err) {
+    console.warn('Open failed', err)
+    return { status: 'missing' }
+  }
+  const name = preferredName !== undefined && preferredName.trim() !== '' ? preferredName : basename(path)
+  return openContentInNewWindow({ content, path, name })
+}
+
+async function openDoc(explicit?: OpenDestination): Promise<void> {
+  if (explicit === 'window' && !isMultiWindow()) {
+    await showAlert('Opening files in new windows is only available in the Notedown desktop app.')
+    return
+  }
+  const destination = resolveOpenDestination(explicit)
+  let opened: OpenResult | null = null
+  try {
+    opened = await io.openFile()
+  } catch (err) {
+    await showAlert(`Open failed: ${errMessage(err)}`)
+    return
+  }
+  if (opened === null) return
+  const file: OpenedFileContent = { content: opened.content, path: opened.path, name: opened.name }
+  const outcome =
+    destination === 'window' ? await openContentInNewWindow(file) : await openContentInTab(file)
+  if (outcome.status === 'failed') {
+    await showAlert(`Open failed: ${outcome.message}`)
+  } else if (outcome.status === 'unsupported') {
+    await showAlert('Opening files in new windows is only available in the Notedown desktop app.')
+  }
+}
+
+async function newWindow(): Promise<void> {
+  const sh = shell
+  if (sh === null || !sh.multiWindow) {
+    await showAlert('Multiple windows are only available in the Notedown desktop app.')
+    return
+  }
+  try {
+    await sh.createEmptyWindow()
+  } catch (err) {
+    await showAlert(`Could not open a new window: ${errMessage(err)}`)
+  }
+}
+
+async function handleRecentMissing(path: string): Promise<void> {
   const entry = appState.get().recents.find((r) => r.path === path)
   const label = entry?.name ?? path
-  if (await loadDocumentFromPath(path)) return
   // C9: the entry must be removed from recents, and the user must SEE an error
   // (window.alert is a no-op in the Tauri webview → FileIO.alert).
   await showAlert(
@@ -227,34 +1475,81 @@ async function openRecent(path: string): Promise<void> {
   )
   const recents = removeRecent(appState.get().recents, path)
   appState.set({ recents })
-  await io.writeRecents(JSON.stringify(recents))
+  await persistRecents(JSON.stringify(recents))
+}
+
+async function openRecent(path: string, explicit?: OpenDestination): Promise<void> {
+  const entry = appState.get().recents.find((r) => r.path === path)
+  const preferredName = entry?.name
+  const destination = resolveOpenDestination(explicit)
+  const outcome =
+    destination === 'window'
+      ? await openPathInNewWindow(path, preferredName)
+      : await openPathInTab(path, preferredName)
+  if (outcome.status === 'missing') {
+    await handleRecentMissing(path)
+    return
+  }
+  if (outcome.status === 'failed') {
+    await showAlert(`Could not open "${preferredName ?? path}": ${outcome.message}`)
+    return
+  }
+  if (outcome.status === 'unsupported') {
+    const fallback = await openPathInTab(path, preferredName)
+    if (fallback.status === 'missing') {
+      await handleRecentMissing(path)
+    } else if (fallback.status === 'failed') {
+      await showAlert(`Could not open "${preferredName ?? path}": ${fallback.message}`)
+    }
+  }
 }
 
 /** Open a path supplied by the OS (file association / Open with / second launch). */
-async function openSystemDocument(path: string): Promise<void> {
-  if (!(await confirmDiscard())) return
-  if (await loadDocumentFromPath(path)) return
-  await showAlert(`Could not open "${basename(path)}": the file was not found or could not be read.`)
+async function openSystemDocument(path: string, forceTab = false): Promise<void> {
+  const destination = forceTab ? 'tab' : resolveOpenDestination()
+  const outcome =
+    destination === 'window' ? await openPathInNewWindow(path) : await openPathInTab(path)
+  const label = basename(path)
+  if (outcome.status === 'opened' || outcome.status === 'activated' || outcome.status === 'owner-focused') {
+    return
+  }
+  if (outcome.status === 'missing') {
+    await showAlert(`Could not open "${label}": the file was not found or could not be read.`)
+    return
+  }
+  if (outcome.status === 'failed') {
+    await showAlert(`Could not open "${label}": ${outcome.message}`)
+    return
+  }
+  if (outcome.status === 'unsupported') {
+    const fallback = await openPathInTab(path)
+    if (fallback.status === 'missing') {
+      await showAlert(`Could not open "${label}": the file was not found or could not be read.`)
+    } else if (fallback.status === 'failed') {
+      await showAlert(`Could not open "${label}": ${fallback.message}`)
+    }
+  }
 }
 
-// Re-entrancy guard: a second OS request can arrive while a dirty-doc confirm
-// or file read is in flight. The path stays buffered in Rust, so just ask the
-// drain loop to run once more.
-let systemOpenBusy = false
-let systemOpenQueued = false
-
-async function drainPendingOpenPaths(): Promise<void> {
+// Re-entrancy guard: a second OS request can arrive while a confirm or file
+// read is in flight. The paths stay buffered in Rust, so just ask the drain
+// loop to run once more.
+async function drainPendingOpenPaths(forceTabForInitialPass = false): Promise<void> {
+  if (io.takePendingOpenPaths === undefined) return
   if (systemOpenBusy) {
     systemOpenQueued = true
     return
   }
   systemOpenBusy = true
   try {
+    let forceTab = forceTabForInitialPass
     do {
       systemOpenQueued = false
       const paths = (await io.takePendingOpenPaths?.()) ?? []
-      const path = paths[0]
-      if (path !== undefined) await openSystemDocument(path)
+      for (const path of paths) {
+        await openSystemDocument(path, forceTab)
+      }
+      forceTab = false
     } while (systemOpenQueued)
   } catch (err) {
     console.warn('System open failed', err)
@@ -267,21 +1562,22 @@ async function drainPendingOpenPaths(): Promise<void> {
  * Consume OS file-open requests. The listener is registered BEFORE the initial
  * drain: Rust buffers first and emits only a wake-up, so an early request is
  * never lost. Both paths call takePendingOpenPaths, which drains atomically —
- * no duplicate opens.
+ * no duplicate opens. Startup paths always open as tabs so an OS launch never
+ * spawns an extra blank window; later requests honor the open-destination pref.
  */
 function wireSystemOpenFiles(): void {
   if (io.takePendingOpenPaths === undefined) return
   const subscribe = io.onOpenFileRequested?.bind(io)
   if (subscribe === undefined) return
   void subscribe(() => {
-    void drainPendingOpenPaths()
+    void drainPendingOpenPaths(false)
   }).catch((err) => console.warn('System open listener failed', err))
-  void drainPendingOpenPaths()
+  void drainPendingOpenPaths(true)
 }
 
 async function clearRecents(): Promise<void> {
   appState.set({ recents: [] })
-  await io.writeRecents('[]')
+  await persistRecents('[]')
 }
 
 /**
@@ -316,30 +1612,28 @@ function collectUnsavedImageSrcs(markdown: string): string[] {
 // Round-9 unified export: the image-inlining + unsaved-doc guard + skip-report
 // logic below backs the html path via the buildInlinedStandaloneHtml helper
 // (the PDF path generates bytes directly — see writePdfExport).
-async function writeHtmlExport(): Promise<void> {
-  const doc = appState.get().doc
+async function writeHtmlExport(doc: WorkspaceDoc): Promise<void> {
   if (doc.path === null && unsavedDocHasLocalImages(doc.content)) {
     await showAlert(
       'HTML export does not support images in unsaved documents: local images cannot be resolved without a saved file location, so they will appear broken. Save the document first, then export again to embed them.'
     )
     return
   }
-  const { html, inlined, skipped } = await buildInlinedStandaloneHtml()
+  const { html, inlined, skipped } = await buildInlinedStandaloneHtml(doc)
   const htmlName = exportBaseName(doc.name) + '.html'
   try {
     const saved = await io.saveFile(null, html, htmlName, { exportKind: 'html' })
     if (saved === null) return // user cancelled the save dialog
     await reportSkippedImages(inlined, skipped)
   } catch (err) {
-    await showAlert(`Export failed: ${err instanceof Error ? err.message : String(err)}`)
+    await showAlert(`Export failed: ${errMessage(err)}`)
   }
 }
 
 // Direct PDF export: generate PDF bytes via markdownToPdfBytesWithImages and
 // write them with saveBytes (exportKind 'pdf'). The OS print dialog is no
 // longer involved, and there is no popup-blocker timing constraint.
-async function writePdfExport(): Promise<void> {
-  const doc = appState.get().doc
+async function writePdfExport(doc: WorkspaceDoc): Promise<void> {
   if (doc.path === null && unsavedDocHasLocalImages(doc.content)) {
     await showAlert(
       'PDF export does not support images in unsaved documents: local images cannot be resolved without a saved file location, so they will appear broken. Save the document first, then export again to embed them.'
@@ -353,23 +1647,26 @@ async function writePdfExport(): Promise<void> {
     if (saved === null) return // user cancelled the save dialog
     await reportSkippedImages(result.inlined.length, result.skipped)
   } catch (err) {
-    await showAlert(`Export failed: ${err instanceof Error ? err.message : String(err)}`)
+    await showAlert(`Export failed: ${errMessage(err)}`)
   }
 }
 
 // Round-9 unified export: single entry point behind the File → Export… menu
 // item (hotkey Mod+Shift+E). The export dialog (chooseExportFormat) shows
 // per-format loss warnings itself, so NO second confirm is needed here.
+// The active document is captured up-front so switching/closing tabs while the
+// dialog or save picker is open still exports the originally chosen content.
 async function exportDoc(): Promise<void> {
+  const doc = workspace?.active() ?? null
+  if (doc === null) return
   let fmt: ExportFormat | null
   try {
     fmt = await chooseExportFormat('html')
   } catch (err) {
-    await showAlert(`Export failed: ${err instanceof Error ? err.message : String(err)}`)
+    await showAlert(`Export failed: ${errMessage(err)}`)
     return
   }
   if (fmt === null) return // user cancelled the export dialog
-  const doc = appState.get().doc
   const base = exportBaseName(doc.name)
   try {
     switch (fmt) {
@@ -378,10 +1675,10 @@ async function exportDoc(): Promise<void> {
         await io.saveFile(null, doc.content, `${base}.txt`, { exportKind: 'txt' })
         break
       case 'html':
-        await writeHtmlExport()
+        await writeHtmlExport(doc)
         break
       case 'pdf':
-        await writePdfExport()
+        await writePdfExport(doc)
         break
       case 'rtf':
         await io.saveFile(null, markdownToRtf(doc.content), `${base}.rtf`, { exportKind: 'rtf' })
@@ -391,7 +1688,7 @@ async function exportDoc(): Promise<void> {
         break
     }
   } catch (err) {
-    await showAlert(`Export failed: ${err instanceof Error ? err.message : String(err)}`)
+    await showAlert(`Export failed: ${errMessage(err)}`)
   }
 }
 
@@ -416,12 +1713,11 @@ function unsavedDocHasLocalImages(markdown: string): boolean {
  * path — both now share this helper, including the fall back to the plain
  * render when inlining fails unexpectedly).
  */
-async function buildInlinedStandaloneHtml(): Promise<{
+async function buildInlinedStandaloneHtml(doc: WorkspaceDoc): Promise<{
   html: string
   inlined: number
   skipped: { src: string; reason: string }[]
 }> {
-  const doc = appState.get().doc
   const opts = {
     title: doc.name,
     theme: resolveTheme(appState.get().settings.theme),
@@ -467,16 +1763,14 @@ async function reportSkippedImages(
 }
 
 // Phase 3 — import a foreign file (md/txt/html/pdf/docx/rtf) as markdown.
-// Flow: confirm discard → pick → pre-conversion loss dialog → convert → load
-// as a new dirty (unsaved) doc. Never overwrites the current file path.
+// Flow: pick → pre-conversion loss dialog → convert → add as a new dirty
+// (unsaved) tab. Never overwrites or discards the current document.
 async function importDoc(): Promise<void> {
-  if (!(await confirmDiscard())) return
-  const prevPath = appState.get().doc.path
-  let picked: { content: Uint8Array | string; name: string; ext: string } | null
+  let picked: { content: Uint8Array | string; name: string; ext: string } | null = null
   try {
     picked = await io.importFile()
   } catch (err) {
-    await showAlert(`Import failed: ${err instanceof Error ? err.message : String(err)}`)
+    await showAlert(`Import failed: ${errMessage(err)}`)
     return
   }
   if (picked === null) return // user cancelled the picker
@@ -487,7 +1781,7 @@ async function importDoc(): Promise<void> {
     try {
       confirmed = await confirmImportLosses(picked.name, format, preLosses)
     } catch (err) {
-      await showAlert(`Import failed: ${err instanceof Error ? err.message : String(err)}`)
+      await showAlert(`Import failed: ${errMessage(err)}`)
       return
     }
     if (!confirmed) return
@@ -499,7 +1793,7 @@ async function importDoc(): Promise<void> {
     markdown = converted.markdown
     losses = converted.losses
   } catch (err) {
-    await showAlert(`Import failed: ${err instanceof Error ? err.message : String(err)}`)
+    await showAlert(`Import failed: ${errMessage(err)}`)
     return
   }
   const extra = losses.filter((l) => !preLosses.includes(l))
@@ -508,19 +1802,67 @@ async function importDoc(): Promise<void> {
   }
   const base = picked.name.includes('.') ? picked.name.replace(/\.[^./\\]+$/, '') : picked.name
   const name = `${base || 'imported'}.md`
-  await clearDraft(io, prevPath)
-  appState.set({ doc: docFromContent(markdown, null, name, true) })
-  await writeSession(io, { path: null, name, ts: Date.now(), cursor: currentCursor() })
+  const id = newDocId()
+  try {
+    await clearWorkspaceDocDraft(io, id)
+  } catch (err) {
+    console.warn('Draft clear failed', err)
+  }
+  const ws = workspace
+  if (ws === null) return
+  let added: { doc: WorkspaceDoc; existing: boolean }
+  try {
+    added = ws.addDocument({
+      id,
+      path: null,
+      name,
+      content: markdown,
+      savedContent: markdown,
+      dirty: true,
+      mode: currentDefaultMode(),
+    })
+  } catch (err) {
+    await showAlert(`Import failed: ${errMessage(err)}`)
+    return
+  }
+  if (added.doc.dirty) flushDraftNow(added.doc)
   // The caret may have been left anywhere by the picker/dialog — focus the
   // editor so the imported document is immediately editable.
   editor?.focus()
 }
 
 export function setContent(content: string): void {
-  const doc = appState.get().doc
-  // dirty derives from the savedContent baseline, so undoing back to the last
-  // saved state clears the dirty dot (and the autosaved draft gets dropped).
-  appState.set({ doc: { ...doc, content, dirty: content !== doc.savedContent } })
+  const ws = workspace
+  if (ws === null) {
+    const doc = appState.get().doc
+    appState.set({ doc: { ...doc, content, dirty: content !== doc.savedContent } })
+    return
+  }
+  const active = ws.active()
+  if (active === null) {
+    const doc = appState.get().doc
+    appState.set({ doc: { ...doc, content, dirty: content !== doc.savedContent } })
+    return
+  }
+  // dirty derives from the savedContent baseline in the workspace, so undoing
+  // back to the last saved state clears the dirty dot (and its draft).
+  ws.updateContent(active.id, content)
+  const ed = editor
+  if (
+    ed !== null &&
+    activeEditorDocId === active.id &&
+    !suppressEditorContentSync &&
+    !switchingEditor &&
+    ed.getContent() !== content
+  ) {
+    suppressEditorContentSync = true
+    try {
+      if (ed.setContent(content)) ed.resetHistory()
+    } finally {
+      suppressEditorContentSync = false
+    }
+  }
+  publishActiveMirror()
 }
 
 export function updateSettings(patch: Partial<Settings>): void {
@@ -528,10 +1870,21 @@ export function updateSettings(patch: Partial<Settings>): void {
   const settings = { ...previous, ...patch }
   appState.set({ settings })
   applyTheme(settings.theme)
+  // Changing the default editing mode updates the active document too, as
+  // before; other parked tabs keep their own mode in their snapshots/workspace
+  // entries until restored.
+  if (settings.defaultMode !== previous.defaultMode) {
+    setMode(settings.defaultMode === 'source' ? 'source' : 'live')
+  }
   applyEditorSettings(settings)
   io.writeSettings(JSON.stringify(settings)).catch((err) => {
     console.warn('Settings save failed', err)
   })
+  if (!settings.autosaveDrafts) {
+    for (const id of Array.from(draftTimers.keys())) cancelDraftTimer(id)
+  } else {
+    syncDraftSchedulingForActive(workspace?.active() ?? null)
+  }
   // Opting in to automatic update checks runs one immediately (the 24h throttle
   // only governs the silent startup check). lastUpdateCheckAt writes leave the
   // flag unchanged, so they never trigger a check.
@@ -541,75 +1894,131 @@ export function updateSettings(patch: Partial<Settings>): void {
 }
 
 function applyEditorSettings(s: Settings): void {
-  if (s.defaultMode !== appState.get().mode) {
-    editor?.setMode(s.defaultMode === 'source' ? 'source' : 'live')
-  }
-  editor?.setWrapping(s.lineWrapping)
-  editor?.setFontSize(s.fontSize)
-  editor?.setLineHeight(s.lineHeight)
+  if (editor === null) return
+  editor.setWrapping(s.lineWrapping)
+  editor.setFontSize(s.fontSize)
+  editor.setLineHeight(s.lineHeight)
   // Other #6: spell check toggle. `?? true` guards a persisted value missing the
   // key (mergeSettings fills defaults, but the guard is free).
-  editor?.setSpellCheck(s.spellCheck ?? true)
+  editor.setSpellCheck(s.spellCheck ?? true)
+  // Per-document mode lives in the workspace: apply the active document's mode,
+  // never the global default (explicit toggles/settings changes go via setMode).
+  const active = workspace?.active() ?? null
+  const mode: DocMode =
+    active !== null ? active.mode : appState.get().mode === 'source' ? 'source' : 'live'
+  editor.setMode(mode)
 }
 
 export function setMode(mode: 'live' | 'source'): void {
-  appState.set({ mode })
-  editor?.setMode(mode)
-}
-
-function scheduleDraftSave(doc: CurrentDoc): void {
-  if (draftTimer !== null) {
-    clearTimeout(draftTimer)
+  const normalized: DocMode = mode === 'source' ? 'source' : 'live'
+  lastKnownMode = normalized
+  const ws = workspace
+  const active = ws?.active() ?? null
+  if (ws !== null && active !== null) {
+    if (active.mode !== normalized) ws.setMode(active.id, normalized)
+    editor?.setMode(normalized)
+    publishActiveMirror()
+    return
   }
-  draftTimer = window.setTimeout(() => {
-    draftTimer = null
-    saveDraft(io, doc.path, doc.content)
-      .then(() => {
-        // I1/I2: capture the cursor AT SAVE time (not at schedule time — the
-        // timer is re-armed on every keystroke) so recovery can restore it.
-        const cursor = editor?.getCursor() ?? null
-        return writeSession(io, { path: doc.path, name: doc.name, ts: Date.now(), cursor })
-      })
-      .catch((err) => {
-        console.warn('Draft save failed', err)
-      })
-  }, AUTOSAVE_DEBOUNCE_MS)
+  appState.set({ mode: normalized })
+  editor?.setMode(normalized)
 }
 
-async function recover(): Promise<void> {
-  try {
-    const session = parseSession(await io.readDraft(SESSION_KEY))
-    if (session === null) return
-    const draft = await io.readDraft(draftKey(session.path))
-    if (!shouldRecover(session, draft)) return
-    const ok = await io.confirm(`Recover unsaved changes to ${session.name}?`)
-    if (ok) {
-      // The recovered draft becomes the new savedContent baseline
-      // (docFromContent sets savedContent = content), so undoing back to the
-      // draft clears the dirty flag — the draft is the reference point, not
-      // the possibly-stale file on disk.
-      appState.set({ doc: docFromContent(draft ?? '', session.path, session.name, true) })
-      // I1/I2: restore the cursor saved with the draft. The subscribe above
-      // applies the content synchronously inside appState.set, so the editor
-      // is ready (and its undo history was just reset for the new document).
-      if (session.cursor !== null) {
-        editor?.setCursor(session.cursor.line, session.cursor.col)
-      }
-    } else {
-      await clearDraft(io, session.path)
+// ---------------------------------------------------------------------------
+// Recents UI (with cleanup-aware context menu)
+// ---------------------------------------------------------------------------
+
+function closeRecentsContextMenu(): void {
+  if (recentsMenuCleanup !== null) {
+    recentsMenuCleanup()
+    recentsMenuCleanup = null
+  }
+}
+
+function openRecentsContextMenu(rec: { path: string; name: string }, x: number, y: number): void {
+  closeRecentsContextMenu()
+  const menu = document.createElement('div')
+  menu.className = 'recent-context-menu'
+  menu.setAttribute('role', 'menu')
+  menu.style.position = 'fixed'
+  menu.style.zIndex = '1000'
+  menu.style.left = `${x}px`
+  menu.style.top = `${y}px`
+  menu.style.minWidth = '180px'
+  menu.style.padding = '4px'
+  menu.style.background = 'var(--surface, #252526)'
+  menu.style.color = 'var(--text, #e6e6e6)'
+  menu.style.border = '1px solid var(--border, #3c3c3c)'
+  menu.style.borderRadius = '6px'
+  menu.style.boxShadow = '0 6px 24px rgba(0, 0, 0, 0.35)'
+
+  const addItem = (label: string, action: string, run: () => void): void => {
+    const item = document.createElement('button')
+    item.type = 'button'
+    item.className = 'menu-item recent-context-item'
+    item.setAttribute('role', 'menuitem')
+    item.dataset.action = action
+    item.textContent = label
+    item.style.width = '100%'
+    item.style.justifyContent = 'flex-start'
+    item.addEventListener('click', () => {
+      closeRecentsContextMenu()
+      run()
+    })
+    menu.appendChild(item)
+  }
+  addItem('Open in New Tab', 'open-recent-new-tab', () => {
+    void openRecent(rec.path, 'tab')
+  })
+  if (isMultiWindow()) {
+    addItem('Open in New Window', 'open-recent-new-window', () => {
+      void openRecent(rec.path, 'window')
+    })
+  }
+
+  document.body.appendChild(menu)
+  const rect = menu.getBoundingClientRect()
+  const viewportW = window.innerWidth || document.documentElement.clientWidth || 0
+  const viewportH = window.innerHeight || document.documentElement.clientHeight || 0
+  if (viewportW > 0 && x + rect.width > viewportW) {
+    menu.style.left = `${Math.max(4, viewportW - rect.width - 4)}px`
+  }
+  if (viewportH > 0 && y + rect.height > viewportH) {
+    menu.style.top = `${Math.max(4, viewportH - rect.height - 4)}px`
+  }
+
+  const onDocPointerDown = (ev: Event): void => {
+    const target = ev.target
+    if (target instanceof Node && menu.contains(target)) return
+    closeRecentsContextMenu()
+  }
+  const onDocKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault()
+      closeRecentsContextMenu()
     }
-  } catch (err) {
-    console.warn('Recovery failed', err)
-  } finally {
-    try {
-      await clearSession(io)
-    } catch (err) {
-      console.warn('Clearing session failed', err)
-    }
+  }
+  const onWindowBlur = (): void => closeRecentsContextMenu()
+  const onWindowResize = (): void => closeRecentsContextMenu()
+
+  document.addEventListener('pointerdown', onDocPointerDown, true)
+  document.addEventListener('mousedown', onDocPointerDown, true)
+  document.addEventListener('keydown', onDocKeyDown, true)
+  window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('resize', onWindowResize)
+  recentsMenuCleanup = () => {
+    document.removeEventListener('pointerdown', onDocPointerDown, true)
+    document.removeEventListener('mousedown', onDocPointerDown, true)
+    document.removeEventListener('keydown', onDocKeyDown, true)
+    window.removeEventListener('blur', onWindowBlur)
+    window.removeEventListener('resize', onWindowResize)
+    menu.remove()
   }
 }
 
 function renderRecents(): void {
+  // Tear down any open context menu and its global listeners before rebuilding.
+  closeRecentsContextMenu()
   const container = document.getElementById('recent-list')
   if (container === null) return
   container.textContent = ''
@@ -647,6 +2056,11 @@ function renderRecents(): void {
     btn.append(label, pathEl)
     btn.addEventListener('click', () => {
       void openRecent(rec.path)
+    })
+    btn.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault()
+      ev.stopPropagation()
+      openRecentsContextMenu(rec, ev.clientX, ev.clientY)
     })
     container.appendChild(btn)
     // Async existence probe: mark the entry as missing when the file can no
@@ -996,10 +2410,19 @@ function wireMenu(): void {
   wireHtmlTableEditListener()
   const actions: Record<string, (ev: MouseEvent) => void> = {
     new: () => {
-      void newDoc()
+      newTab()
+    },
+    'new-window': () => {
+      void newWindow()
     },
     open: () => {
       void openDoc()
+    },
+    'open-new-tab': () => {
+      void openDoc('tab')
+    },
+    'open-new-window': () => {
+      void openDoc('window')
     },
     save: () => {
       void saveDoc()
@@ -1097,8 +2520,12 @@ function wireMenu(): void {
 // focused).
 const APP_HOTKEY_IDS = [
   'new',
+  'new-window',
   'open',
   'open-recent',
+  'close-tab',
+  'next-tab',
+  'prev-tab',
   'save',
   'save-as',
   'export',
@@ -1110,7 +2537,10 @@ const APP_HOTKEY_IDS = [
 function wireHotkeys(): void {
   const handlers: Record<string, () => void> = {
     new: () => {
-      void newDoc()
+      newTab()
+    },
+    'new-window': () => {
+      void newWindow()
     },
     open: () => {
       void openDoc()
@@ -1136,6 +2566,12 @@ function wireHotkeys(): void {
         submenu.setAttribute('aria-expanded', 'true')
       }
     },
+    'close-tab': () => {
+      const id = workspace?.getState().activeId ?? ''
+      if (id !== '') void closeTab(id)
+    },
+    'next-tab': () => cycleTab(1),
+    'prev-tab': () => cycleTab(-1),
     save: () => {
       void saveDoc()
     },
@@ -1183,8 +2619,8 @@ function wireCloseGuard(): void {
     // we must call preventDefault() synchronously before awaiting the
     // confirm dialog, then explicitly destroy() if the user confirms.
     // destroy() bypasses close-requested so there is no re-entrancy.
-    // For a clean doc we still preventDefault then destroy so the window
-    // actually closes even when the Rust side has auto-prevented.
+    // Every dirty document in the workspace is confirmed in turn; cancelling
+    // any one aborts the whole window close.
     //
     // C8 NOTE: root cause was likely twofold: (1) `runtime` const cached at
     // module load before Tauri ready → `runtime === 'tauri'` was false so this
@@ -1200,25 +2636,23 @@ function wireCloseGuard(): void {
     getCurrentWindow()
       .onCloseRequested(async (event) => {
         event.preventDefault()
-        const doc = appState.get().doc
-        if (!doc.dirty) {
-          await getCurrentWindow()
-            .destroy()
-            .catch((err) => console.warn('[close-guard] destroy failed — check desktop.json window permissions', err))
-          return
-        }
-        const ok = await io.confirm(`Discard unsaved changes to ${doc.name}?`)
-        if (ok) {
-          await getCurrentWindow()
-            .destroy()
-            .catch((err) => console.warn('[close-guard] destroy failed — check desktop.json window permissions', err))
+        if (windowDestroying) return
+        if (closeGuardBusy) return
+        closeGuardBusy = true
+        try {
+          const ok = await confirmDiscardAllDocs()
+          if (!ok) return
+          await prepareForWindowClose()
+          await destroyCurrentWindow('close-guard')
+        } finally {
+          closeGuardBusy = false
         }
       })
       .catch((err) => console.warn('[close-guard] onCloseRequested registration failed — check desktop.json window permissions', err))
   }
   // Browser dev mode: beforeunload keeps the tab from closing silently.
   window.addEventListener('beforeunload', (e) => {
-    if (appState.get().doc.dirty) {
+    if (hasDirtyDocs()) {
       e.preventDefault()
       e.returnValue = ''
     }
@@ -1374,25 +2808,313 @@ function tableHotkeyMap(): KeyBinding[] {
   ]
 }
 
+// ---------------------------------------------------------------------------
+// Tab transfers between windows / incoming offers
+// ---------------------------------------------------------------------------
+
+async function removeTabAfterTransfer(id: string): Promise<void> {
+  const ws = workspace
+  if (ws === null) return
+  const doc = ws.getDoc(id)
+  if (doc === undefined) return
+  const wasActive = ws.getState().activeId === id
+  const pathToRelease = doc.path
+  editorSnapshots.delete(id)
+  cancelDraftTimer(id)
+  // Leave a dirty document's draft in place for the target window (the shared
+  // id/draft namespace is now owned by the target; clearing here could race the
+  // target's own draft write). Clean documents have no draft to preserve.
+  if (doc.dirty) dirtyDraftIds.delete(id)
+  else clearDraftNow(id)
+  // Releasing is safe because Rust only drops the claim when this window still
+  // owns it (after a move or new-window creation the claim already belongs to
+  // the target window).
+  if (pathToRelease !== null && shell !== null) {
+    try {
+      void Promise.resolve(shell.releaseFile(pathToRelease)).catch((err) => {
+        console.warn('releaseFile failed', err)
+      })
+    } catch (err) {
+      console.warn('releaseFile failed', err)
+    }
+  }
+  const result = ws.close(id)
+  if (result === null) return
+  if (wasActive && result.activeId !== '') editor?.focus()
+  if (ws.getState().docs.length === 0) {
+    if (isMultiWindow() && isTauri()) {
+      await persistLayoutNow()
+      await destroyCurrentWindow('last-tab-transferred')
+    } else {
+      ws.createUntitled(undefined, currentDefaultMode())
+      editor?.focus()
+    }
+  }
+}
+
+async function moveTabToWindow(id: string, targetLabel: string): Promise<void> {
+  const sh = shell
+  if (sh === null || !sh.multiWindow) return
+  const ws = workspace
+  if (ws === null) return
+  const doc = ws.getDoc(id)
+  if (doc === undefined || targetLabel === '') return
+  tabs?.setBusyTab(id)
+  try {
+    let accepted = false
+    try {
+      accepted = await sh.moveToWindow(toWindowDocument(doc), targetLabel)
+    } catch (err) {
+      await showAlert(`Could not move tab: ${errMessage(err)}`)
+      return
+    }
+    if (accepted) {
+      await removeTabAfterTransfer(id)
+    } else {
+      await showAlert('The other window could not accept this tab.')
+    }
+  } finally {
+    tabs?.setBusyTab(null)
+  }
+}
+
+async function moveTabToNewWindow(id: string): Promise<void> {
+  const sh = shell
+  if (sh === null || !sh.multiWindow) {
+    await showAlert('Opening documents in new windows is only available in the Notedown desktop app.')
+    return
+  }
+  const ws = workspace
+  if (ws === null) return
+  const doc = ws.getDoc(id)
+  if (doc === undefined) return
+  tabs?.setBusyTab(id)
+  try {
+    try {
+      await sh.openInNewWindow(toWindowDocument(doc))
+    } catch (err) {
+      await showAlert(`Could not move tab to a new window: ${errMessage(err)}`)
+      return
+    }
+    await removeTabAfterTransfer(id)
+  } finally {
+    tabs?.setBusyTab(null)
+  }
+}
+
+async function detachTab(id: string, release: TabDragRelease): Promise<void> {
+  const sh = shell
+  if (sh === null || !sh.multiWindow) return
+  const ws = workspace
+  if (ws === null) return
+  const doc = ws.getDoc(id)
+  if (doc === undefined) return
+  tabs?.setBusyTab(id)
+  try {
+    let result: TabDropResult = { kind: 'none' }
+    try {
+      result = await sh.dropTab(toWindowDocument(doc), {
+        screenX: release.screenX,
+        screenY: release.screenY,
+        windowX: window.screenX,
+        windowY: window.screenY,
+        windowWidth: window.outerWidth,
+        windowHeight: window.outerHeight,
+      })
+    } catch (err) {
+      await showAlert(`Could not move tab: ${errMessage(err)}`)
+      return
+    }
+    if (result.kind === 'none') return
+    if (result.kind === 'new-window') {
+      // The shell already created a new window for the dropped tab.
+      await removeTabAfterTransfer(id)
+      return
+    }
+    if (result.kind === 'moved') {
+      if (result.accepted) {
+        await removeTabAfterTransfer(id)
+      } else {
+        await showAlert('The other window could not accept this tab.')
+      }
+    }
+  } finally {
+    tabs?.setBusyTab(null)
+  }
+}
+
+async function wireDocumentOffers(): Promise<void> {
+  const sh = shell
+  if (sh === null) return
+  try {
+    await sh.onDocumentOffered(async (doc) => {
+      const ws = workspace
+      if (ws === null) return false
+      if (ws.getDoc(doc.id) !== undefined) return false
+      if (doc.path !== null && ws.findByPath(doc.path) !== undefined) return false
+      let added: { doc: WorkspaceDoc; existing: boolean }
+      try {
+        added = ws.addDocument(documentSeedFromWindowDocument(doc))
+      } catch (err) {
+        console.warn('Incoming document add failed', err)
+        return false
+      }
+      if (added.existing) return false
+      if (added.doc.dirty) {
+        dirtyDraftIds.add(added.doc.id)
+        void writeWorkspaceDocDraft(io, added.doc).catch((err) => {
+          console.warn('Draft save failed', err)
+        })
+      }
+      editor?.focus()
+      return true
+    })
+  } catch (err) {
+    console.warn('Document offer listener failed', err)
+  }
+}
+
+async function wireShellSync(): Promise<void> {
+  const sh = shell
+  if (sh === null) return
+  try {
+    await sh.onSettingsChanged((json) => {
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(json)
+      } catch {
+        return
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const merged = mergeSettings(parsed as Partial<Settings>)
+      const previous = appState.get().settings
+      if (JSON.stringify(merged) === JSON.stringify(previous)) return
+      appState.set({ settings: merged })
+      applyTheme(merged.theme)
+      // Remote settings apply live without writing them back (no event loop).
+      applyEditorSettings(merged)
+      if (!merged.autosaveDrafts) {
+        for (const id of Array.from(draftTimers.keys())) cancelDraftTimer(id)
+      } else {
+        syncDraftSchedulingForActive(workspace?.active() ?? null)
+      }
+    })
+  } catch (err) {
+    console.warn('Settings sync listener failed', err)
+  }
+  try {
+    await sh.onRecentsChanged((json) => {
+      const recents = parseRecents(json)
+      if (JSON.stringify(recents) === JSON.stringify(appState.get().recents)) return
+      appState.set({ recents })
+    })
+  } catch (err) {
+    console.warn('Recents sync listener failed', err)
+  }
+}
+
+function initTabs(): void {
+  const ws = workspace
+  if (ws === null) return
+  const tabBar = document.getElementById('tab-bar')
+  if (tabBar === null) {
+    console.warn('Missing #tab-bar; tab strip disabled')
+    return
+  }
+  tabs = createTabs({
+    mount: tabBar,
+    getState: () => workspace?.getState() ?? { docs: [], activeId: '' },
+    subscribe: (fn) => workspace?.subscribe(fn) ?? (() => {}),
+    onActivate: (id) => {
+      activateWorkspaceDoc(id)
+      editor?.focus()
+    },
+    onClose: (id) => {
+      void closeTab(id)
+    },
+    onNew: () => {
+      newTab()
+    },
+    onReorder: (id, toIndex) => {
+      workspace?.move(id, toIndex)
+    },
+    onDetach: (id, release) => {
+      void detachTab(id, release)
+    },
+    onMoveToNewWindow: (id) => {
+      void moveTabToNewWindow(id)
+    },
+    onMoveToWindow: (id, label) => {
+      void moveTabToWindow(id, label)
+    },
+    listWindows: async () => {
+      const sh = shell
+      if (sh === null) return []
+      try {
+        const wins = await sh.listWindows()
+        const label = currentWindowLabel()
+        return label === null ? wins : wins.filter((win) => win.label !== label)
+      } catch (err) {
+        console.warn('listWindows failed', err)
+        return []
+      }
+    },
+    canMoveBetweenWindows: () => isMultiWindow(),
+  })
+}
+
 export async function initApp(): Promise<void> {
   // The editor module pulls in the ~518 KB cm-editor chunk (CM6 +
   // codemirror-live-markdown + its inlined hljs languages); kicking off the
-  // import immediately lets the chunk fetch in parallel with loadSettings,
-  // while the app shell (menubar/status bar) stays independent.
+  // import immediately lets the chunk fetch in parallel with settings/workspace
+  // bootstrap, while the app shell (menubar/status bar) stays independent.
   const editorModule = import('../editor/editor')
   io = getFileIO()
+  const platformShell = getPlatformShell()
+  shell = platformShell
 
   const settings = await loadSettings(io)
+  let loadedRecentsJson: string | null = null
+  try {
+    loadedRecentsJson = await io.readRecents()
+  } catch (err) {
+    console.warn('Recents load failed', err)
+  }
+  const initialRecents = parseRecents(loadedRecentsJson)
   // Defensive mode normalization: settings.defaultMode is 'live' | 'source'
   // (a possibly-stored 'preview' from an older build is coerced by
   // settings.mergeSettings), but treat anything else as 'live' regardless.
-  appState.set({ settings, mode: settings.defaultMode === 'source' ? 'source' : 'live' })
+  const initialDefaultMode: DocMode = settings.defaultMode === 'source' ? 'source' : 'live'
+  lastKnownMode = initialDefaultMode
+  appState.set({ settings, mode: initialDefaultMode, recents: initialRecents })
   applyTheme(settings.theme)
 
+  const windowLabel = currentWindowLabel()
+  const isMainWindow = !isTauri() || windowLabel === null || windowLabel === 'main'
+  // Main/web persist to the base layout key; secondary desktop windows use a
+  // per-window key so they can never clobber the main window's restored layout.
+  layoutStorageKey = isMainWindow ? WORKSPACE_LAYOUT_KEY : `${WORKSPACE_LAYOUT_KEY}:${windowLabel}`
+
+  let bootstrap: WindowDocument | null = null
+  try {
+    bootstrap = await platformShell.takeBootstrap()
+  } catch (err) {
+    console.warn('Window bootstrap read failed', err)
+    bootstrap = null
+  }
+
+  const initialWorkspace = await initializeWorkspace(bootstrap, isMainWindow)
+  workspace = initialWorkspace
+  const initialActive = initialWorkspace.active()
+  if (initialActive !== null) lastKnownMode = initialActive.mode
+  publishActiveMirror(initialActive)
+
   const { createEditor } = await editorModule
-  editor = createEditor(byId('editor'), {
-    content: appState.get().doc.content,
-    mode: settings.defaultMode === 'source' ? 'source' : 'live',
+  const editorInitialContent = initialActive?.content ?? ''
+  const editorInitialMode: DocMode = initialActive?.mode ?? initialDefaultMode
+  const createdEditor = createEditor(byId('editor'), {
+    content: editorInitialContent,
+    mode: editorInitialMode,
     wrap: settings.lineWrapping,
     fontSize: settings.fontSize,
     lineHeight: settings.lineHeight,
@@ -1427,14 +3149,46 @@ export async function initApp(): Promise<void> {
       }
     },
   })
-  editor.onChange((content) => setContent(content))
+  editor = createdEditor
+  activeEditorDocId = initialActive !== null ? initialActive.id : null
+  createdEditor.onChange((content) => {
+    if (suppressEditorContentSync || switchingEditor) return
+    const ws = workspace
+    if (ws === null) return
+    const id = activeEditorDocId
+    if (id === null) return
+    if (ws.getDoc(id) === undefined) return
+    ws.updateContent(id, content)
+  })
+  createdEditor.onCursorChange((cursor) => {
+    if (switchingEditor || suppressEditorContentSync) return
+    const ws = workspace
+    if (ws === null || activeEditorDocId === null) return
+    ws.setCursor(activeEditorDocId, { line: cursor.line, col: cursor.col })
+  })
+  if (initialActive !== null) {
+    if (createdEditor.getContent() !== initialActive.content) {
+      suppressEditorContentSync = true
+      try {
+        if (createdEditor.setContent(initialActive.content)) createdEditor.resetHistory()
+      } finally {
+        suppressEditorContentSync = false
+      }
+    }
+    createdEditor.setCursor(initialActive.cursor.line, initialActive.cursor.col)
+  }
   applyEditorSettings(settings)
-  navigator = createNavigator({
+  const createdNavigator = createNavigator({
     mount: byId('navigator-panel'),
     getEditor: () => editor,
     onPreferenceChange: (enabled) => updateSettings({ navigatorVisible: enabled }),
   })
-  wireSettingsModal({ getSettings: () => appState.get().settings, onApply: (patch) => updateSettings(patch) })
+  navigator = createdNavigator
+  wireSettingsModal({
+    getSettings: () => appState.get().settings,
+    onApply: (patch) => updateSettings(patch),
+    supportsWindows: () => shell?.multiWindow === true,
+  })
   wireImportDialog()
   wireExportDialog()
   wireHelpModal()
@@ -1445,19 +3199,23 @@ export async function initApp(): Promise<void> {
   const menubarRoot = byId('menubar-root')
   renderMenubar(menubarRoot, { extraPinned: settings.extraMenuAlwaysVisible })
   lastExtraPinned = settings.extraMenuAlwaysVisible
-  navigator.setEnabled(settings.navigatorVisible)
-  navigator.update(appState.get().doc.content, appState.get().doc.path ?? 'untitled')
+  createdNavigator.setEnabled(settings.navigatorVisible)
+  createdNavigator.update(appState.get().doc.content, currentMirrorDocId ?? 'untitled')
 
-  // Subscribe early so ANY doc.content change (recovery, open, new, open-recent)
-  // flows into the editor. The controller's setContent never fires onChange, so
-  // this cannot create a feedback loop and cannot flip the dirty flag.
+  // Subscribe early so doc mirror changes (tab switches/edits/opens) flow into
+  // the navigator/recents/menubar and, only for non-switch document replacement,
+  // into the editor. Tab switching drives the editor directly via snapshots and
+  // suppresses this content sync so snapshot restores are never clobbered.
   appState.subscribe((s) => {
-    navigator?.update(s.doc.content, s.doc.path ?? 'untitled')
+    navigator?.update(s.doc.content, currentMirrorDocId ?? 'untitled')
     if (s.settings.extraMenuAlwaysVisible !== lastExtraPinned) {
       lastExtraPinned = s.settings.extraMenuAlwaysVisible
       renderMenubar(byId('menubar-root'), { extraPinned: s.settings.extraMenuAlwaysVisible })
-      // Rebuilding the menubar replaces its data-action buttons, so re-attach listeners.
+      // Rebuilding the menubar replaces its data-action buttons and the
+      // #recent-list placeholder, so re-attach listeners and repopulate recents.
       wireMenu()
+      renderRecents()
+      lastRecentsJson = JSON.stringify(s.recents)
     }
     // Run after any menubar rebuild so a freshly rendered toolbar button gets
     // its aria-pressed/active state back.
@@ -1467,41 +3225,40 @@ export async function initApp(): Promise<void> {
       lastRecentsJson = recentsJson
       renderRecents()
     }
-    // Dirty→clean transition (save, undo back to the saved content): drop the
-    // autosaved draft. Idempotent — clearDraft on a missing draft is a no-op.
-    if (lastDirty && !s.doc.dirty) {
-      void clearDraft(io, s.doc.path).catch((err) => {
-        console.warn('Draft clear failed', err)
-      })
-    }
-    // C1: any full-document replace (new/open/open-recent/recover) flows
-    // through this subscription, and setContent returns true exactly when it
-    // actually replaced the document — reset the undo history there so Ctrl+Z
-    // can never undo back into the previous document.
+    // C1 fallback: full-document replacement not going through tab switching
+    // (e.g. external setContent) resets undo history; suppressed during switch
+    // so each tab keeps its own snapshot/undo stack.
     const ed = editor
-    if (ed !== null && ed.setContent(s.doc.content)) {
-      ed.resetHistory()
+    if (
+      ed !== null &&
+      !suppressEditorContentSync &&
+      !switchingEditor &&
+      ed.getContent() !== s.doc.content
+    ) {
+      suppressEditorContentSync = true
+      try {
+        if (ed.setContent(s.doc.content)) {
+          ed.resetHistory()
+        }
+      } finally {
+        suppressEditorContentSync = false
+      }
     }
-    if (s.doc.dirty && s.settings.autosaveDrafts) {
-      scheduleDraftSave(s.doc)
-    } else if (draftTimer !== null) {
-      clearTimeout(draftTimer)
-      draftTimer = null
-    }
-    lastDirty = s.doc.dirty
   })
 
-  const recents = parseRecents(await io.readRecents())
-  appState.set({ recents })
+  initialWorkspace.subscribe(onWorkspaceState)
 
-  await recover()
-
+  initTabs()
   wireStatusMode()
   wireMenu()
   wireHotkeys()
   wireWindowFocus()
   wireCloseGuard()
   renderRecents()
+  lastRecentsJson = JSON.stringify(appState.get().recents)
+  scheduleLayoutPersist()
+  await wireDocumentOffers()
+  await wireShellSync()
   wireSystemOpenFiles()
   wireUpdateChecks()
 }

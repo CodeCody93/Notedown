@@ -24,8 +24,15 @@ export interface ShortcutDef {
 // Keep this array in PLAN §9 table order — it drives menu order elsewhere.
 export const SHORTCUTS: ShortcutDef[] = [
   { id: 'new', keys: ['Mod-n'], label: 'New' },
+  // Tabs/multiwindow: Mod-n stays the primary new-tab action; Mod-Shift-n opens
+  // a separate window on desktop. Close/next/previous tab use browser-familiar
+  // chords (no conflicts — see findDuplicateChords()).
+  { id: 'new-window', keys: ['Mod-Shift-n'], label: 'New window' },
   { id: 'open', keys: ['Mod-o'], label: 'Open' },
   { id: 'open-recent', keys: ['Mod-Shift-o'], label: 'Open Recent' },
+  { id: 'close-tab', keys: ['Mod-w'], label: 'Close tab' },
+  { id: 'next-tab', keys: ['Mod-Tab'], label: 'Next tab' },
+  { id: 'prev-tab', keys: ['Mod-Shift-Tab'], label: 'Previous tab' },
   { id: 'save', keys: ['Mod-s'], label: 'Save' },
   { id: 'save-as', keys: ['Mod-Shift-s'], label: 'Save as' },
   { id: 'export', keys: ['Mod-Shift-e'], label: 'Export' },

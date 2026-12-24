@@ -47,6 +47,8 @@ export interface SaveOptions {
   html?: boolean
   /** Round-9 unified export: selects the export save-dialog filters. When absent with html:true, treated as 'html'. */
   exportKind?: 'txt' | 'html' | 'docx' | 'rtf' | 'pdf'
+  /** Called after the destination path is known/chosen but BEFORE any bytes are written. Return false to cancel the save without writing. */
+  beforeWrite?: (path: string) => boolean | Promise<boolean>
 }
 
 export interface FileIO {

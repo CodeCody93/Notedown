@@ -85,7 +85,10 @@ describe('renderMenubar', () => {
     const ids = [
       // File
       'new',
+      'new-window',
       'open',
+      'open-new-tab',
+      'open-new-window',
       'open-recent',
       'save',
       'save-as',
@@ -142,10 +145,13 @@ describe('renderMenubar', () => {
     }
   })
 
-  it('File menu order is New, Open, Open Recent, Import…, Save, Save as, Export…, Settings, Help, Check for updates…, About (round-9 unified export)', () => {
+  it('File menu order is New, New window, Open, Open in New Tab…, Open in New Window…, Open Recent, Import…, Save, Save as, Export…, Settings, Help, Check for updates…, About', () => {
     expect(FILE_MENU.map((e) => e.id)).toEqual([
       'new',
+      'new-window',
       'open',
+      'open-new-tab',
+      'open-new-window',
       'open-recent',
       'import',
       'save',
@@ -162,6 +168,27 @@ describe('renderMenubar', () => {
     const updateEntry = FILE_MENU.find((e) => e.id === 'check-updates')
     expect(updateEntry?.label).toBe('Check for updates…')
     expect(updateEntry?.dividerBefore).toBe(true)
+  })
+
+  it('renders the tab and multiwindow File entries with matching labels and hotkeys', () => {
+    const root = renderRoot()
+    const newWindow = root.querySelector<HTMLElement>('[data-action="new-window"]')
+    expect(newWindow?.querySelector('.menu-label')?.textContent).toBe('New window')
+    expect(newWindow?.querySelector('.hotkey')?.textContent).toBe(labelFor('new-window'))
+    const openNewTab = root.querySelector<HTMLElement>('[data-action="open-new-tab"]')
+    expect(openNewTab?.querySelector('.menu-label')?.textContent).toBe('Open in New Tab…')
+    expect(openNewTab?.querySelector('.hotkey')).toBeNull()
+    const openNewWindow = root.querySelector<HTMLElement>('[data-action="open-new-window"]')
+    expect(openNewWindow?.querySelector('.menu-label')?.textContent).toBe('Open in New Window…')
+    expect(openNewWindow?.querySelector('.hotkey')).toBeNull()
+
+    expect(FILE_MENU.find((e) => e.id === 'new')?.label).toBe('New')
+    expect(FILE_MENU.find((e) => e.id === 'new')?.hotkey).toBe('new')
+    expect(FILE_MENU.find((e) => e.id === 'open')?.hotkey).toBe('open')
+    const ids = FILE_MENU.map((e) => e.id)
+    expect(ids.indexOf('new-window')).toBe(ids.indexOf('new') + 1)
+    expect(ids.indexOf('open-new-tab')).toBe(ids.indexOf('open') + 1)
+    expect(ids.indexOf('open-new-window')).toBe(ids.indexOf('open-new-tab') + 1)
   })
 
   it('renders the Open Recent submenu with the #recent-list placeholder and Clear recent', () => {

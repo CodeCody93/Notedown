@@ -23,6 +23,9 @@ Notedown is a local-first Markdown editor with live preview, built with Tauri v2
 - Import from Markdown, HTML, DOCX, and PDF
 - Tables, task lists, footnotes, definition lists, highlights, sub/superscript, and CSS-based charts
 - Local draft recovery, recent files, and session restore
+- Tabs with per-tab undo history, editing mode, and draft recovery on both web and desktop
+- Desktop multiple native windows: move or tear off tabs, and route OS file opens to the active window
+- Configurable open destination (new tab or new window on desktop) plus tab/window shortcuts
 - OS file associations for `.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`, and `.mdwn`
 - Single-instance forwarding so opening a second document reuses the running window
 - Built-in update checks against GitHub Releases, with optional daily automatic checks
@@ -89,6 +92,28 @@ file associations, recent files, and images saved next to the document.
 Full platform notes, Gatekeeper/SmartScreen details, update/uninstall steps, and
 system requirements are in [`docs/install.md`](docs/install.md).
 
+### Tabs and multiple windows
+
+Tabs work in both the web app and the desktop app. The tab strip sits between the
+menubar and editor, and each tab keeps its own undo history, selection, scroll
+position, editing mode, and autosaved draft. **Settings → Files → Open files in**
+chooses whether ordinary opens (`Mod+O`, a normal Open Recent click, and OS file
+opens) go to a new tab (default) or a new window (desktop only); explicit
+**Open in New Tab…** / **Open in New Window…** commands override the preference.
+Opening a file that is already open focuses the existing tab or window.
+
+Desktop builds also support multiple native windows. Use **File → New window**
+(`Mod+Shift+N`), **File → Open in New Window…**, drag a tab out of the strip, or
+right-click a tab and choose **Move to New Window** / **Move to Window**. A file
+cannot be open in two windows at once, and Save As checks for duplicates before
+writing. Tab shortcuts: `Mod+N` new tab, `Mod+W` close tab, `Mod+Tab` /
+`Mod+Shift+Tab` next/previous tab, and `Mod+Shift+N` new window (desktop).
+Secondary windows are live-session only — after a full restart only the main
+window's tabs are restored. In a browser (with no separate windows), shortcuts
+such as `Ctrl+W` and `Ctrl+Tab` may be intercepted by the browser. See
+[`docs/tabs-multiwindow.md`](docs/tabs-multiwindow.md) for the full guide,
+persistence model, limitations, and QA checklist.
+
 ## Web app
 
 Live demo: <https://codecody93.github.io/Notedown/>
@@ -100,6 +125,7 @@ The web target is the same Vite frontend built as a static site and deployed to 
 - Pasted images are embedded as inline `data:` URLs, capped at about 2 MB each.
 - Browser storage (settings, recents, drafts, file handles) can be evicted. Treat it as a convenience, not a backup.
 - There is no OS integration (file associations, native recents, native dialogs).
+- Tabs work in the browser, but separate windows are desktop-only; the browser may intercept shortcuts such as `Ctrl+W` and `Ctrl+Tab`.
 
 See [`docs/web.md`](docs/web.md) for the deployment details and the browser QA checklist. The desktop app remains the recommended path for heavy local file work.
 
@@ -181,12 +207,12 @@ Pushes to `main` deploy the web app to GitHub Pages. A version bump on `main` al
 
 ## Project layout
 
-- `src/app/` - application state, menus, shortcuts, formatting, drafts, import/export
-- `src/editor/` - CodeMirror 6 wiring and live preview
+- `src/app/` - application state, tabs/workspace, menus, shortcuts, formatting, drafts, import/export
+- `src/editor/` - CodeMirror 6 wiring, live preview, and per-tab editor snapshots
 - `src/embed/` - embeddable editor entry point and public API
 - `src/render/` - Node-only server rendering entry (`@codecody93/notedown-editor/render`)
 - `examples/embed-demo/` - local demo for the embeddable editor (`npm run demo:embed`)
-- `src/platform/` - file I/O abstraction with browser and Tauri implementations
+- `src/platform/` - file I/O and multi-window shell abstractions with browser and Tauri implementations
 - `src/styles/` - application and embed styles
 - `src-tauri/` - Tauri v2 Rust backend, capabilities, and icons
 - `scripts/` - release/version and embed build helper scripts

@@ -11,10 +11,12 @@ import {
 import { DEFAULT_SETTINGS } from '../src/app/settings'
 import type { Settings } from '../src/app/settings'
 
-function makeDeps(overrides: Partial<Settings> = {}) {
+function makeDeps(overrides: Partial<Settings> = {}, supportsWindows?: boolean) {
   return {
     getSettings: vi.fn(() => ({ ...DEFAULT_SETTINGS, ...overrides })),
     onApply: vi.fn(),
+    // Omit the callback for the default/web case; pass a boolean to simulate desktop.
+    ...(supportsWindows === undefined ? {} : { supportsWindows: () => supportsWindows }),
   }
 }
 
@@ -34,6 +36,13 @@ function inputByName(name: string, value: string): HTMLInputElement {
   const el = dialog().querySelector<HTMLInputElement>(`input[name="${name}"][value="${value}"]`)
   if (el === null) throw new Error(`Missing input ${name}=${value}`)
   return el
+}
+
+function fieldsetByLegend(legendText: string): HTMLFieldSetElement {
+  const fieldsets = Array.from(dialog().querySelectorAll<HTMLFieldSetElement>('fieldset.settings-fieldset'))
+  const match = fieldsets.find((fieldset) => fieldset.querySelector('legend')?.textContent === legendText)
+  if (match === undefined) throw new Error(`Missing fieldset ${legendText}`)
+  return match
 }
 
 describe('settings modal', () => {
@@ -62,6 +71,8 @@ describe('settings modal', () => {
     // values come from DEFAULT_SETTINGS
     expect(inputByName('settings-theme', 'system').checked).toBe(true)
     expect(inputByName('settings-mode', 'live').checked).toBe(true)
+    expect(inputByName('settings-open-destination', 'tab').checked).toBe(true)
+    expect(inputByName('settings-open-destination', 'window').checked).toBe(false)
     expect(byId<HTMLInputElement>('settings-font-size').value).toBe('15')
     expect(byId<HTMLInputElement>('settings-line-height').value).toBe('1.6')
     expect(byId<HTMLInputElement>('settings-line-wrap').checked).toBe(true)
@@ -70,7 +81,8 @@ describe('settings modal', () => {
     expect(byId<HTMLInputElement>('settings-extra-menu').checked).toBe(false)
     expect(byId<HTMLInputElement>('settings-navigator').checked).toBe(true)
     expect(byId<HTMLInputElement>('settings-auto-update').checked).toBe(false)
-    expect(dialog().querySelector('.settings-hint')?.textContent).toBe(
+    expect(fieldsetByLegend('Files').querySelector('legend')?.textContent).toBe('Files')
+    expect(fieldsetByLegend('Updates').querySelector('.settings-hint')?.textContent).toBe(
       'Contacts GitHub once a day when enabled.',
     )
     // opening/refreshing never fires onApply
@@ -164,6 +176,63 @@ describe('settings modal', () => {
     source.dispatchEvent(new Event('change', { bubbles: true }))
     expect(deps.onApply).toHaveBeenCalledWith({ defaultMode: 'source' })
     expect(deps.onApply).toHaveBeenCalledTimes(1)
+  })
+
+  it('defaults to a web-safe Files section: New tab only, New window disabled with desktop-only hint', () => {
+    openSettingsModal()
+    const tab = inputByName('settings-open-destination', 'tab')
+    const win = inputByName('settings-open-destination', 'window')
+    const hint = fieldsetByLegend('Files').querySelector<HTMLElement>('.settings-hint')
+    expect(tab.checked).toBe(true)
+    expect(tab.disabled).toBe(false)
+    expect(win.checked).toBe(false)
+    expect(win.disabled).toBe(true)
+    expect(hint?.hidden).toBe(false)
+    expect(hint?.textContent).toBe('Separate windows are desktop-only.')
+    // Even a programmatic change on the disabled option must not apply.
+    win.checked = true
+    win.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(deps.onApply).not.toHaveBeenCalled()
+    // Selecting New tab still applies the tab destination.
+    tab.checked = true
+    tab.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(deps.onApply).toHaveBeenCalledWith({ openDestination: 'tab' })
+  })
+
+  it('shows the effective New tab choice when a stored window preference opens on web', () => {
+    deps.getSettings.mockReturnValue({ ...DEFAULT_SETTINGS, openDestination: 'window' })
+    openSettingsModal()
+    expect(inputByName('settings-open-destination', 'tab').checked).toBe(true)
+    expect(inputByName('settings-open-destination', 'window').checked).toBe(false)
+    expect(inputByName('settings-open-destination', 'window').disabled).toBe(true)
+  })
+
+  it('enables and applies New window when the host supports separate windows', () => {
+    // beforeEach already wired the default (web) dialog; rewire through the
+    // connected-root path to exercise availability syncing, then verify layout.
+    const rewireDeps = makeDeps({}, true)
+    wireSettingsModal(rewireDeps)
+    openSettingsModal()
+    const win = inputByName('settings-open-destination', 'window')
+    const hint = fieldsetByLegend('Files').querySelector<HTMLElement>('.settings-hint')
+    expect(win.disabled).toBe(false)
+    expect(hint?.hidden).toBe(true)
+
+    win.checked = true
+    win.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(rewireDeps.onApply).toHaveBeenCalledWith({ openDestination: 'window' })
+    // The rewire swapped deps, so the original mock is inert.
+    expect(deps.onApply).not.toHaveBeenCalled()
+
+    closeSettingsModal()
+    const desktopDeps = makeDeps({ openDestination: 'window' }, true)
+    wireSettingsModal(desktopDeps)
+    openSettingsModal()
+    expect(inputByName('settings-open-destination', 'window').checked).toBe(true)
+    const tab = inputByName('settings-open-destination', 'tab')
+    tab.checked = true
+    tab.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(desktopDeps.onApply).toHaveBeenCalledWith({ openDestination: 'tab' })
   })
 
   it('closes on Escape, backdrop click, and the close button', () => {

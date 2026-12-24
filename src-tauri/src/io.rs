@@ -14,13 +14,19 @@ use std::path::PathBuf;
 
 use base64::Engine;
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_dialog::{
     DialogExt, FilePath, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
 };
 use tauri_plugin_opener::OpenerExt;
 
 use crate::mobile_fs;
+
+/// Broadcast event names emitted after settings/recents are persisted so other
+/// open windows can refresh their in-memory copies. The payload is the JSON
+/// string exactly as written to disk.
+const SETTINGS_CHANGED_EVENT: &str = "notedown:settings-changed";
+const RECENTS_CHANGED_EVENT: &str = "notedown:recents-changed";
 
 /// Result of picking and reading a document (serde camelCase, matches `tauri.ts`).
 #[derive(Debug, Serialize)]
@@ -109,8 +115,20 @@ fn looks_like_uri(s: &str) -> bool {
 /// (`FilePath::Path`) reads via `std::fs`; mobile (`FilePath::Url`) delegates to
 /// `mobile_fs` (which errors for M1).
 #[tauri::command(async)]
-pub fn pick_and_read(app: AppHandle) -> Result<Option<OpenResult>, String> {
+pub fn pick_and_read(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<OpenResult>, String> {
     let mut dialog = app.dialog().file();
+    // Parent the dialog to the invoking window so it opens as a sheet/modal
+    // of the correct window in a multi-window session. (`set_parent` only
+    // exists on desktop; mobile compiles without it.)
+    #[cfg(desktop)]
+    {
+        dialog = dialog.set_parent(&window);
+    }
+    #[cfg(not(desktop))]
+    let _ = &window;
     for (name, exts) in markdown_filters() {
         dialog = dialog.add_filter(name, exts);
     }
@@ -159,8 +177,17 @@ pub fn pick_and_read(app: AppHandle) -> Result<Option<OpenResult>, String> {
 /// errors like the rest of the M1 seam — `content://`/`file://` import lands
 /// in M5 (see `mobile_fs`).
 #[tauri::command(async)]
-pub fn pick_and_read_bytes(app: AppHandle) -> Result<Option<ImportBytesResult>, String> {
+pub fn pick_and_read_bytes(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<ImportBytesResult>, String> {
     let mut dialog = app.dialog().file();
+    #[cfg(desktop)]
+    {
+        dialog = dialog.set_parent(&window);
+    }
+    #[cfg(not(desktop))]
+    let _ = &window;
     for (name, exts) in import_filters() {
         dialog = dialog.add_filter(name, exts);
     }
@@ -205,11 +232,18 @@ pub fn read_file(path: String) -> Result<String, String> {
 #[tauri::command(async)]
 pub fn pick_save_path(
     app: AppHandle,
+    window: WebviewWindow,
     suggested: Option<String>,
     html: Option<bool>,
     kind: Option<String>,
 ) -> Result<Option<String>, String> {
     let mut dialog = app.dialog().file();
+    #[cfg(desktop)]
+    {
+        dialog = dialog.set_parent(&window);
+    }
+    #[cfg(not(desktop))]
+    let _ = &window;
     match kind.as_deref() {
         Some("txt") => {
             for (name, exts) in txt_filters() {
@@ -315,12 +349,17 @@ pub fn read_settings(app: AppHandle) -> Result<Option<String>, String> {
     read_json_file(&app_data_dir(&app)?.join("settings.json"))
 }
 
-/// `write_settings(app, json)` — persist `settings.json` (creates the dir).
+/// `write_settings(app, json)` — persist `settings.json` (creates the dir) and
+/// broadcast the saved JSON string to every window.
 #[tauri::command]
 pub fn write_settings(app: AppHandle, json: String) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     fs::create_dir_all(&dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
-    fs::write(dir.join("settings.json"), json).map_err(|e| format!("write settings: {e}"))
+    fs::write(dir.join("settings.json"), &json).map_err(|e| format!("write settings: {e}"))?;
+    if let Err(err) = app.emit(SETTINGS_CHANGED_EVENT, json) {
+        eprintln!("emit {SETTINGS_CHANGED_EVENT}: {err}");
+    }
+    Ok(())
 }
 
 /// `read_recents(app)` — the app's `recents.json` (or `None` when absent).
@@ -329,12 +368,17 @@ pub fn read_recents(app: AppHandle) -> Result<Option<String>, String> {
     read_json_file(&app_data_dir(&app)?.join("recents.json"))
 }
 
-/// `write_recents(app, json)` — persist `recents.json` (creates the dir).
+/// `write_recents(app, json)` — persist `recents.json` (creates the dir) and
+/// broadcast the saved JSON string to every window.
 #[tauri::command]
 pub fn write_recents(app: AppHandle, json: String) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     fs::create_dir_all(&dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
-    fs::write(dir.join("recents.json"), json).map_err(|e| format!("write recents: {e}"))
+    fs::write(dir.join("recents.json"), &json).map_err(|e| format!("write recents: {e}"))?;
+    if let Err(err) = app.emit(RECENTS_CHANGED_EVENT, json) {
+        eprintln!("emit {RECENTS_CHANGED_EVENT}: {err}");
+    }
+    Ok(())
 }
 
 /// Path to the drafts directory (`<app_data>/drafts`).
@@ -404,14 +448,24 @@ pub fn clear_draft(app: AppHandle, key: String) -> Result<(), String> {
 // runs on the worker pool instead. Same applies to the other dialog commands
 // above (`pick_and_read`, `pick_and_read_bytes`, `pick_save_path`, `write_image`).
 #[tauri::command(async)]
-pub fn confirm_dialog(app: AppHandle, message: String) -> Result<bool, String> {
-    let reply = app
+pub fn confirm_dialog(
+    app: AppHandle,
+    window: WebviewWindow,
+    message: String,
+) -> Result<bool, String> {
+    let mut dialog = app
         .dialog()
         .message(message)
         .title("Notedown")
         .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::YesNo)
-        .blocking_show_with_result();
+        .buttons(MessageDialogButtons::YesNo);
+    #[cfg(desktop)]
+    {
+        dialog = dialog.parent(&window);
+    }
+    #[cfg(not(desktop))]
+    let _ = &window;
+    let reply = dialog.blocking_show_with_result();
     Ok(reply == MessageDialogResult::Yes)
 }
 
@@ -419,11 +473,19 @@ pub fn confirm_dialog(app: AppHandle, message: String) -> Result<bool, String> {
 /// OK button. The Tauri webview's `window.alert` is a no-op (user-results C9),
 /// so the UI routes through this command instead. Mirrors `confirm_dialog`.
 #[tauri::command(async)]
-pub fn alert_dialog(app: AppHandle, message: String) -> Result<(), String> {
-    app.dialog()
-        .message(message)
-        .title("Notedown")
-        .blocking_show();
+pub fn alert_dialog(
+    app: AppHandle,
+    window: WebviewWindow,
+    message: String,
+) -> Result<(), String> {
+    let mut dialog = app.dialog().message(message).title("Notedown");
+    #[cfg(desktop)]
+    {
+        dialog = dialog.parent(&window);
+    }
+    #[cfg(not(desktop))]
+    let _ = &window;
+    dialog.blocking_show();
     Ok(())
 }
 
@@ -451,6 +513,7 @@ pub fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 #[tauri::command(async)]
 pub fn write_image(
     app: AppHandle,
+    window: WebviewWindow,
     doc_path: Option<String>,
     filename: String,
     bytes: Vec<u8>,
@@ -472,13 +535,22 @@ pub fn write_image(
                 .ok_or_else(|| format!("write_image: doc path has no directory: {p}"))?;
             parent.to_path_buf()
         }
-        _ => match app.dialog().file().blocking_pick_folder() {
-            None => return Ok(None),
-            Some(FilePath::Path(dir)) => dir,
-            Some(FilePath::Url(_)) => {
-                return Err("write_image: mobile folder URIs land in M5".to_string())
+        _ => {
+            let mut dialog = app.dialog().file();
+            #[cfg(desktop)]
+            {
+                dialog = dialog.set_parent(&window);
             }
-        },
+            #[cfg(not(desktop))]
+            let _ = &window;
+            match dialog.blocking_pick_folder() {
+                None => return Ok(None),
+                Some(FilePath::Path(dir)) => dir,
+                Some(FilePath::Url(_)) => {
+                    return Err("write_image: mobile folder URIs land in M5".to_string())
+                }
+            }
+        }
     };
     fs::create_dir_all(&dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
     let target = dir.join(&safe);

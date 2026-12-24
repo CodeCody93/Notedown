@@ -12,6 +12,8 @@ export interface Settings {
   spellCheck: boolean
   defaultMode: 'live' | 'source'
   navigatorVisible: boolean
+  /** Where ordinary file opens go: a new tab (default) or a new window (desktop only). */
+  openDestination: 'tab' | 'window'
   autoCheckForUpdates: boolean
   lastUpdateCheckAt: number | null
 }
@@ -26,6 +28,7 @@ export const DEFAULT_SETTINGS: Settings = {
   spellCheck: true,
   defaultMode: 'live',
   navigatorVisible: true,
+  openDestination: 'tab',
   // Opt-in: no network call happens unless the user turns this on (or asks for
   // an update check manually).
   autoCheckForUpdates: false,
@@ -46,6 +49,10 @@ export function mergeSettings(stored: Partial<Settings> | null | undefined): Set
         target[key] = value === true
       } else if (key === 'lastUpdateCheckAt') {
         target[key] = typeof value === 'number' && Number.isFinite(value) ? value : null
+      } else if (key === 'openDestination') {
+        // Only 'window' opts into separate windows; anything invalid falls back
+        // to the default 'tab' (including legacy/corrupt stored values).
+        target[key] = value === 'window' ? 'window' : 'tab'
       } else {
         // 'preview' mode was removed — a stored value from an older build must not
         // resurrect it, so coerce anything outside the narrowed union to 'live'.

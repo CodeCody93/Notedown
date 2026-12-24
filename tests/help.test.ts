@@ -11,8 +11,14 @@ import { closeHelpModal, isHelpOpen, openHelpModal, wireHelpModal } from '../src
 
 const CORE_FILE_IDS = [
   'new',
+  'new-window',
   'open',
+  'open-new-tab',
+  'open-new-window',
   'open-recent',
+  'close-tab',
+  'next-tab',
+  'prev-tab',
   'save',
   'save-as',
   'export',
@@ -85,6 +91,20 @@ describe('help content', () => {
     for (const entry of HELP_ENTRIES) {
       if (entry.hotkeyId !== null) expect(known.has(entry.hotkeyId)).toBe(true)
     }
+  })
+
+  it('documents tabs and multi-window ids with resolving hotkeys', () => {
+    const tabAndWindowIds = ['new-window', 'open-new-tab', 'open-new-window', 'close-tab', 'next-tab', 'prev-tab']
+    expect(missingHelpIds(tabAndWindowIds)).toEqual([])
+    for (const id of ['new-window', 'close-tab', 'next-tab', 'prev-tab']) {
+      const entry = entryById(id)
+      expect(entry.hotkeyId).toBe(id)
+      const chords = keysFor(id, 'win')
+      expect(chords.length).toBeGreaterThan(0)
+      for (const chord of chords) expect(chordLabel(chord, 'win').length).toBeGreaterThan(0)
+    }
+    expect(entryById('open-new-tab').hotkeyId).toBeNull()
+    expect(entryById('open-new-window').hotkeyId).toBeNull()
   })
 
   it('missingHelpIds reports unknown ids', () => {

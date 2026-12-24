@@ -49,9 +49,11 @@ export const tauriIO: FileIO = {
         kind: opts?.exportKind ?? null,
       })
       if (picked === null) return null // user cancelled the picker
+      if (opts?.beforeWrite !== undefined && !(await opts.beforeWrite(picked))) return null
       await call<void>('write_file', { path: picked, content })
       return picked
     }
+    if (opts?.beforeWrite !== undefined && !(await opts.beforeWrite(path))) return null
     await call<void>('write_file', { path, content })
     return path
   },

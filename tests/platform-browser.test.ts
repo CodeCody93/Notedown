@@ -159,6 +159,101 @@ describe('fallback save/download', () => {
   })
 })
 
+describe('saveFile beforeWrite preflight', () => {
+  it('cancels a fallback download Save As without downloading when beforeWrite returns false', async () => {
+    const { create } = stubDownloadUrls()
+    const click = vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(() => {})
+    const beforeWrite = vi.fn(async () => false)
+
+    const result = await browserIO.saveFile(null, '# hello', 'note.md', { beforeWrite })
+
+    expect(result).toBeNull()
+    expect(beforeWrite).toHaveBeenCalledTimes(1)
+    expect(beforeWrite.mock.calls[0]?.[0]).toMatch(/^web:[^/]+\/note\.md$/)
+    expect(create).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it('proceeds with the fallback download and passes the returned path when beforeWrite returns true', async () => {
+    const { create } = stubDownloadUrls()
+    const click = vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(() => {})
+    vi.useFakeTimers()
+    const beforeWrite = vi.fn(async () => true)
+
+    const path = await browserIO.saveFile(null, '# hello', 'note.md', { beforeWrite })
+
+    expect(path).toMatch(/^web:[^/]+\/note\.md$/)
+    expect(beforeWrite).toHaveBeenCalledTimes(1)
+    expect(beforeWrite).toHaveBeenCalledWith(path)
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(click).toHaveBeenCalledTimes(1)
+    vi.runAllTimers()
+  })
+
+  it('cancels a File System Access Save As before creating a writable', async () => {
+    const write = vi.fn(async () => {})
+    const close = vi.fn(async () => {})
+    const handle = {
+      name: 'picked.md',
+      getFile: vi.fn(),
+      createWritable: vi.fn(async () => ({ write, close })),
+      requestPermission: vi.fn(async () => 'granted'),
+    }
+    setPicker(
+      'showSaveFilePicker',
+      vi.fn(async () => handle),
+    )
+    const beforeWrite = vi.fn(async () => false)
+
+    const result = await browserIO.saveFile(null, '# hello', 'note.md', { beforeWrite })
+
+    expect(result).toBeNull()
+    expect(beforeWrite).toHaveBeenCalledTimes(1)
+    expect(beforeWrite.mock.calls[0]?.[0]).toMatch(/^fs:[^/]+\/picked\.md$/)
+    expect(handle.createWritable).not.toHaveBeenCalled()
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('writes a File System Access Save As and passes the returned path when beforeWrite returns true', async () => {
+    const write = vi.fn(async () => {})
+    const close = vi.fn(async () => {})
+    const handle = {
+      name: 'picked.md',
+      getFile: vi.fn(),
+      createWritable: vi.fn(async () => ({ write, close })),
+      requestPermission: vi.fn(async () => 'granted'),
+    }
+    setPicker(
+      'showSaveFilePicker',
+      vi.fn(async () => handle),
+    )
+    const beforeWrite = vi.fn(async () => true)
+
+    const result = await browserIO.saveFile(null, '# hello', 'note.md', { beforeWrite })
+
+    expect(result).toMatch(/^fs:[^/]+\/picked\.md$/)
+    expect(beforeWrite).toHaveBeenCalledTimes(1)
+    expect(beforeWrite).toHaveBeenCalledWith(result)
+    expect(handle.createWritable).toHaveBeenCalledTimes(1)
+    expect(write).toHaveBeenCalledWith('# hello')
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels an existing web-path re-save without downloading when beforeWrite returns false', async () => {
+    const { create } = stubDownloadUrls()
+    const click = vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(() => {})
+    const path = encodeDocPath('web', 'existing-id', 'notes.md')
+    const beforeWrite = vi.fn(async () => false)
+
+    const saved = await browserIO.saveFile(path, 'updated body', undefined, { beforeWrite })
+
+    expect(saved).toBeNull()
+    expect(beforeWrite).toHaveBeenCalledWith(path)
+    expect(create).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  })
+})
+
 describe('saveInlineImage', () => {
   it('rejects images over the 2 MB cap with a user-facing alert', async () => {
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => {})
