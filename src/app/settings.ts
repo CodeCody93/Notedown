@@ -12,6 +12,8 @@ export interface Settings {
   spellCheck: boolean
   defaultMode: 'live' | 'source'
   navigatorVisible: boolean
+  /** Keep the tab strip visible even when only one tab is open (default true). */
+  showTabBarOnSingleTab: boolean
   /** Where ordinary file opens go: a new tab (default) or a new window (desktop only). */
   openDestination: 'tab' | 'window'
   autoCheckForUpdates: boolean
@@ -28,6 +30,7 @@ export const DEFAULT_SETTINGS: Settings = {
   spellCheck: true,
   defaultMode: 'live',
   navigatorVisible: true,
+  showTabBarOnSingleTab: true,
   openDestination: 'tab',
   // Opt-in: no network call happens unless the user turns this on (or asks for
   // an update check manually).
@@ -47,6 +50,10 @@ export function mergeSettings(stored: Partial<Settings> | null | undefined): Set
       if (key === 'autoCheckForUpdates') {
         // Strict boolean opt-in: anything but true (missing/corrupt JSON) stays off.
         target[key] = value === true
+      } else if (key === 'showTabBarOnSingleTab') {
+        // Only a strict stored false hides the single-tab tab strip; anything
+        // missing/corrupt stays on the default true.
+        target[key] = value === false ? false : true
       } else if (key === 'lastUpdateCheckAt') {
         target[key] = typeof value === 'number' && Number.isFinite(value) ? value : null
       } else if (key === 'openDestination') {

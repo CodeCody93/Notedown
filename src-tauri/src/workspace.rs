@@ -326,13 +326,12 @@ fn create_empty_window_internal(
         allocate_window_label(app, &mut inner)
     };
     match build_document_window(app, &label, "Notedown", None, None) {
-        Ok(new_window) => {
+        Ok(_) => {
             {
                 let mut inner = state.lock();
                 inner.reserved_labels.remove(&label);
                 inner.active_label = Some(label.clone());
             }
-            crate::apply_platform_window_tweaks(&new_window);
             Ok(label)
         }
         Err(err) => {
@@ -505,13 +504,12 @@ pub fn create_document_window(
     };
 
     match build_document_window(&app, &label, &title, x, y) {
-        Ok(new_window) => {
+        Ok(_) => {
             {
                 let mut inner = state.lock();
                 inner.reserved_labels.remove(&label);
                 inner.active_label = Some(label.clone());
             }
-            crate::apply_platform_window_tweaks(&new_window);
             Ok(label)
         }
         Err(err) => {

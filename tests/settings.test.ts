@@ -13,6 +13,7 @@ describe('DEFAULT_SETTINGS', () => {
       spellCheck: true,
       defaultMode: 'live',
       navigatorVisible: true,
+      showTabBarOnSingleTab: true,
       openDestination: 'tab',
       autoCheckForUpdates: false,
       lastUpdateCheckAt: null,
@@ -44,6 +45,7 @@ describe('mergeSettings', () => {
     expect(merged.spellCheck).toBe(DEFAULT_SETTINGS.spellCheck)
     expect(merged.defaultMode).toBe(DEFAULT_SETTINGS.defaultMode)
     expect(merged.navigatorVisible).toBe(DEFAULT_SETTINGS.navigatorVisible)
+    expect(merged.showTabBarOnSingleTab).toBe(DEFAULT_SETTINGS.showTabBarOnSingleTab)
     expect(merged.openDestination).toBe(DEFAULT_SETTINGS.openDestination)
   })
 
@@ -65,6 +67,15 @@ describe('mergeSettings', () => {
   it('spellCheck: passes a stored false through and defaults to true when absent', () => {
     expect(mergeSettings({ spellCheck: false }).spellCheck).toBe(false)
     expect(mergeSettings({}).spellCheck).toBe(true)
+  })
+
+  it('showTabBarOnSingleTab: only a strict false disables; defaults to true', () => {
+    expect(mergeSettings({ showTabBarOnSingleTab: false }).showTabBarOnSingleTab).toBe(false)
+    expect(mergeSettings({ showTabBarOnSingleTab: true }).showTabBarOnSingleTab).toBe(true)
+    expect(mergeSettings({}).showTabBarOnSingleTab).toBe(true)
+    expect(mergeSettings({ showTabBarOnSingleTab: 'no' as unknown as boolean }).showTabBarOnSingleTab).toBe(true)
+    expect(mergeSettings({ showTabBarOnSingleTab: 0 as unknown as boolean }).showTabBarOnSingleTab).toBe(true)
+    expect(mergeSettings({ showTabBarOnSingleTab: null as unknown as boolean }).showTabBarOnSingleTab).toBe(true)
   })
 
   it('autoCheckForUpdates: only a strict true opts in; anything else is false', () => {

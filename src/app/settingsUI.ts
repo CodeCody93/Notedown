@@ -35,6 +35,7 @@ interface SettingsEls {
   spellCheck: HTMLInputElement
   extraMenu: HTMLInputElement
   navigator: HTMLInputElement
+  tabBarSingleTab: HTMLInputElement
   autoUpdate: HTMLInputElement
   windowRadio: HTMLInputElement
   windowsHint: HTMLElement
@@ -231,13 +232,21 @@ function buildMenubarFieldset(): { fieldset: HTMLFieldSetElement; extraMenu: HTM
   return { fieldset, extraMenu }
 }
 
-function buildPanelsFieldset(): { fieldset: HTMLFieldSetElement; navigator: HTMLInputElement } {
+function buildPanelsFieldset(): {
+  fieldset: HTMLFieldSetElement
+  navigator: HTMLInputElement
+  tabBarSingleTab: HTMLInputElement
+} {
   const fieldset = buildFieldset('Panels')
   const navigator = document.createElement('input')
   navigator.type = 'checkbox'
   navigator.id = 'settings-navigator'
   fieldset.appendChild(row(navigator, 'Navigator panel'))
-  return { fieldset, navigator }
+  const tabBarSingleTab = document.createElement('input')
+  tabBarSingleTab.type = 'checkbox'
+  tabBarSingleTab.id = 'settings-tab-bar-single-tab'
+  fieldset.appendChild(row(tabBarSingleTab, 'Show Tab Bar when only 1 tab is open'))
+  return { fieldset, navigator, tabBarSingleTab }
 }
 
 function buildUpdatesFieldset(): { fieldset: HTMLFieldSetElement; autoUpdate: HTMLInputElement } {
@@ -308,6 +317,7 @@ function buildDialog(): SettingsEls {
     spellCheck: editing.spellCheck,
     extraMenu: menubar.extraMenu,
     navigator: panels.navigator,
+    tabBarSingleTab: panels.tabBarSingleTab,
     autoUpdate: updates.autoUpdate,
     windowRadio: files.windowRadio,
     windowsHint: files.windowsHint,
@@ -394,6 +404,10 @@ function onNavigatorChange(ev: Event): void {
   applyPatch({ navigatorVisible: (ev.target as HTMLInputElement).checked })
 }
 
+function onTabBarSingleTabChange(ev: Event): void {
+  applyPatch({ showTabBarOnSingleTab: (ev.target as HTMLInputElement).checked })
+}
+
 function onAutoUpdateChange(ev: Event): void {
   applyPatch({ autoCheckForUpdates: (ev.target as HTMLInputElement).checked })
 }
@@ -413,6 +427,7 @@ function attachListeners(): void {
   els.spellCheck.addEventListener('change', onSpellCheckChange)
   els.extraMenu.addEventListener('change', onExtraMenuChange)
   els.navigator.addEventListener('change', onNavigatorChange)
+  els.tabBarSingleTab.addEventListener('change', onTabBarSingleTabChange)
   els.autoUpdate.addEventListener('change', onAutoUpdateChange)
   for (const radio of els.dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
     radio.addEventListener('change', onRadioChange)
@@ -432,6 +447,7 @@ function detachListeners(): void {
   els.spellCheck.removeEventListener('change', onSpellCheckChange)
   els.extraMenu.removeEventListener('change', onExtraMenuChange)
   els.navigator.removeEventListener('change', onNavigatorChange)
+  els.tabBarSingleTab.removeEventListener('change', onTabBarSingleTabChange)
   els.autoUpdate.removeEventListener('change', onAutoUpdateChange)
   for (const radio of els.dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
     radio.removeEventListener('change', onRadioChange)
@@ -463,6 +479,7 @@ function refreshValues(): void {
   els.spellCheck.checked = s.spellCheck
   els.extraMenu.checked = s.extraMenuAlwaysVisible
   els.navigator.checked = s.navigatorVisible
+  els.tabBarSingleTab.checked = s.showTabBarOnSingleTab !== false
   els.autoUpdate.checked = s.autoCheckForUpdates
 }
 

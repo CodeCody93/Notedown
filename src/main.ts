@@ -1,8 +1,15 @@
 import { getEditor, initApp } from './app/app'
 import { appState } from './app/state'
 import type { AppState } from './app/state'
+import { installScrollSnapping, isWebKitGtk } from './editor/scrollSnap'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from '@tauri-apps/api/core'
+
+// Linux WebKitGTK can settle wheel scrolls on half-pixel offsets, blurring
+// text. Native scrolling stays untouched; after a scroll settles, every
+// scrollable app pane (editor, navigator, settings, help, …) is snapped back
+// onto whole CSS pixels.
+if (isWebKitGtk()) installScrollSnapping(document)
 
 function countWords(content: string): number {
   const trimmed = content.trim()

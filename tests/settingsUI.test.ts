@@ -80,6 +80,7 @@ describe('settings modal', () => {
     expect(byId<HTMLInputElement>('settings-spellcheck').checked).toBe(true)
     expect(byId<HTMLInputElement>('settings-extra-menu').checked).toBe(false)
     expect(byId<HTMLInputElement>('settings-navigator').checked).toBe(true)
+    expect(byId<HTMLInputElement>('settings-tab-bar-single-tab').checked).toBe(true)
     expect(byId<HTMLInputElement>('settings-auto-update').checked).toBe(false)
     expect(fieldsetByLegend('Files').querySelector('legend')?.textContent).toBe('Files')
     expect(fieldsetByLegend('Updates').querySelector('.settings-hint')?.textContent).toBe(
@@ -145,11 +146,15 @@ describe('settings modal', () => {
     const navigator = byId<HTMLInputElement>('settings-navigator')
     navigator.checked = false
     navigator.dispatchEvent(new Event('change'))
+    const tabBarSingleTab = byId<HTMLInputElement>('settings-tab-bar-single-tab')
+    tabBarSingleTab.checked = false
+    tabBarSingleTab.dispatchEvent(new Event('change'))
     expect(deps.onApply).toHaveBeenNthCalledWith(1, { lineWrapping: false })
     expect(deps.onApply).toHaveBeenNthCalledWith(2, { autosaveDrafts: false })
     expect(deps.onApply).toHaveBeenNthCalledWith(3, { extraMenuAlwaysVisible: true })
     expect(deps.onApply).toHaveBeenNthCalledWith(4, { spellCheck: false })
     expect(deps.onApply).toHaveBeenNthCalledWith(5, { navigatorVisible: false })
+    expect(deps.onApply).toHaveBeenNthCalledWith(6, { showTabBarOnSingleTab: false })
   })
 
   it('reflects and applies the automatic update setting', () => {
@@ -290,6 +295,7 @@ describe('settings modal', () => {
       lineWrapping: false,
       spellCheck: false,
       defaultMode: 'source',
+      showTabBarOnSingleTab: false,
     })
     openSettingsModal()
     expect(inputByName('settings-theme', 'dark').checked).toBe(true)
@@ -297,6 +303,7 @@ describe('settings modal', () => {
     expect(byId<HTMLInputElement>('settings-font-size').value).toBe('20')
     expect(byId<HTMLInputElement>('settings-line-wrap').checked).toBe(false)
     expect(byId<HTMLInputElement>('settings-spellcheck').checked).toBe(false)
+    expect(byId<HTMLInputElement>('settings-tab-bar-single-tab').checked).toBe(false)
   })
 
   it('removes the document keydown listener on close', () => {

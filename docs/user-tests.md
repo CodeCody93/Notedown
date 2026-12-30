@@ -113,6 +113,8 @@ web app (the web app has tabs but no separate windows).
 
 - [ ] **T17 — Cross-window sync and web/mobile limitations.** Change settings in one desktop window: other live windows update live without a write loop; opening a file updates Open Recent in other windows. **Web:** two browser tabs of the web app mirror settings/recents via `storage` events, but there are no separate windows. **Mobile:** confirm mobile still has no multi-window UI/support (only the `main` window capability is granted).
 
+- [ ] **T18 — Single-tab Tab Bar visibility.** Fresh profile shows the tab strip by default, and **Settings → Panels** has the checkbox "Show Tab Bar when only 1 tab is open" checked. Unchecking hides the strip while one tab is open (the editor still fills the window and the status bar is not stretched); re-checking shows it again. With 2+ tabs the strip always stays visible regardless of the setting. The setting persists across reload/restart. On desktop, another open window mirrors the change live.
+
 ### Notes
 
 - No native titlebar-drag-to-merge exists; supported merge/rearrange gestures are tab drag and the tab context menu **Move to New Window** / **Move to Window**.
@@ -120,3 +122,9 @@ web app (the web app has tabs but no separate windows).
 - Close-tab/window prompts are discard/cancel only — save before closing if you want to keep changes.
 - Web browsers may reserve `Ctrl/Cmd+W`, `Ctrl/Cmd+Tab`, and `Ctrl/Cmd+Shift+N`; the web app has no separate windows, and mobile has no multi-window support.
 - Wayland and mixed-DPI multi-monitor drag drops are approximate; command-based moves are the reliable fallback.
+
+---
+
+## Linux scrolling
+
+- [ ] **L1 — Wheel scrolling stays crisp when maximized.** On Kubuntu 25.10 (WebKitGTK/Wayland), maximize Notedown with a long document, wheel-scroll one notch at a time: text must stay sharp after every step (not blurry on alternating steps). Check the editor plus a scrollable dialog/Navigator; verify touchpad two-finger scrolling still feels native. Also check the embed demo on WebKitGTK if available.

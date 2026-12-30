@@ -101,6 +101,9 @@ chooses whether ordinary opens (`Mod+O`, a normal Open Recent click, and OS file
 opens) go to a new tab (default) or a new window (desktop only); explicit
 **Open in New Tab…** / **Open in New Window…** commands override the preference.
 Opening a file that is already open focuses the existing tab or window.
+**Settings → Panels → Show Tab Bar when only 1 tab is open** controls whether the
+tab strip stays visible when a single tab is open (it always appears with multiple
+tabs).
 
 Desktop builds also support multiple native windows. Use **File → New window**
 (`Mod+Shift+N`), **File → Open in New Window…**, drag a tab out of the strip, or

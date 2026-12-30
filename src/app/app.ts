@@ -528,6 +528,7 @@ function applyWorkspaceState(state: WorkspaceState): void {
     publishActiveMirror(null)
   }
   syncDraftSchedulingForActive(activeDoc)
+  syncTabBarVisibility()
   scheduleLayoutPersist()
 }
 
@@ -1869,6 +1870,7 @@ export function updateSettings(patch: Partial<Settings>): void {
   const previous = appState.get().settings
   const settings = { ...previous, ...patch }
   appState.set({ settings })
+  syncTabBarVisibility()
   applyTheme(settings.theme)
   // Changing the default editing mode updates the active document too, as
   // before; other parked tabs keep their own mode in their snapshots/workspace
@@ -2990,6 +2992,7 @@ async function wireShellSync(): Promise<void> {
       const previous = appState.get().settings
       if (JSON.stringify(merged) === JSON.stringify(previous)) return
       appState.set({ settings: merged })
+      syncTabBarVisibility()
       applyTheme(merged.theme)
       // Remote settings apply live without writing them back (no event loop).
       applyEditorSettings(merged)
@@ -3011,6 +3014,14 @@ async function wireShellSync(): Promise<void> {
   } catch (err) {
     console.warn('Recents sync listener failed', err)
   }
+}
+
+function syncTabBarVisibility(): void {
+  const tabBar = document.getElementById('tab-bar')
+  if (tabBar === null) return
+  const docs = workspace?.getState().docs ?? []
+  const show = appState.get().settings.showTabBarOnSingleTab !== false || docs.length > 1
+  tabBar.hidden = !show
 }
 
 function initTabs(): void {
@@ -3061,6 +3072,7 @@ function initTabs(): void {
     },
     canMoveBetweenWindows: () => isMultiWindow(),
   })
+  syncTabBarVisibility()
 }
 
 export async function initApp(): Promise<void> {

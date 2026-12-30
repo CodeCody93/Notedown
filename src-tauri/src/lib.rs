@@ -3,31 +3,6 @@ mod mobile_fs;
 mod open;
 mod workspace;
 
-/// Apply per-platform tweaks to a webview window. Called for the initial
-/// window(s) in `setup` and for every window created later via `workspace`.
-pub(crate) fn apply_platform_window_tweaks(window: &tauri::WebviewWindow) {
-    // WebKitGTK's smooth scrolling animates the scroll offset through
-    // fractional pixel positions, so text is rasterised off the pixel
-    // grid and looks blurry on alternating mouse-wheel steps (reported
-    // on Kubuntu 25.10). The setting only affects discrete wheel and
-    // keyboard scrolling; touchpad/touch gestures are unaffected.
-    // See AGENTS.md Gotchas.
-    #[cfg(target_os = "linux")]
-    {
-        use webkit2gtk::{SettingsExt, WebViewExt};
-
-        let _ = window.with_webview(|webview| {
-            if let Some(settings) = webview.inner().settings() {
-                settings.set_enable_smooth_scrolling(false);
-            }
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = window;
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let startup_paths = open::paths_from_args(
@@ -54,14 +29,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
             workspace::handle_window_event(window, event);
-        })
-        .setup(|app| {
-            use tauri::Manager;
-
-            for window in app.webview_windows().values() {
-                apply_platform_window_tweaks(window);
-            }
-            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             io::pick_and_read,

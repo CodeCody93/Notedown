@@ -24,6 +24,7 @@ import type { KeyBinding } from '@codemirror/view'
 import { formattingHotkeyMap, markdownListKeymap } from '../app/formatting'
 import { parseOutline, type OutlineHeading } from '../app/outline'
 import { createEditor, type EditorController } from '../editor/editor'
+import { installScrollSnapping, isWebKitGtk } from '../editor/scrollSnap'
 import { createEmbedTheme, type EmbedTheme } from './theme'
 import {
   createToolbar,
@@ -349,6 +350,11 @@ export function createNotedownEditor(opts: CreateNotedownEditorOptions): Notedow
     root.insertBefore(toolbar.element, surface)
   }
 
+  // Linux WebKitGTK can settle wheel scrolls on half-pixel offsets, blurring
+  // text. Scope the settle fix to the embed's own root so the host document is
+  // never touched.
+  const removeScrollSnap = isWebKitGtk() ? installScrollSnapping(root) : null
+
   return {
     element: root,
     getValue: (): string => editor.getContent(),
@@ -378,6 +384,7 @@ export function createNotedownEditor(opts: CreateNotedownEditorOptions): Notedow
     destroy: (): void => {
       if (destroyed) return
       destroyed = true
+      removeScrollSnap?.()
       theme.destroy()
       if (toolbar !== null) {
         toolbar.destroy()

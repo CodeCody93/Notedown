@@ -7,6 +7,25 @@
   grid-template-rows: auto auto minmax(0, 1fr) auto;
 }
 
+/* Explicit row placement keeps the editor in the 1fr row when the single-tab
+   tab bar is hidden (display:none): without it auto-placement would shift the
+   editor area into the auto row and stretch the status bar. */
+#menubar {
+  grid-row: 1;
+}
+
+#tab-bar {
+  grid-row: 2;
+}
+
+#editor-area {
+  grid-row: 3;
+}
+
+#statusbar {
+  grid-row: 4;
+}
+
 .tab-bar {
   flex: 0 0 auto;
   min-width: 0;
@@ -27,7 +46,7 @@
 .tab-list {
   display: flex;
   align-items: stretch;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   height: 100%;
   overflow-x: auto;
